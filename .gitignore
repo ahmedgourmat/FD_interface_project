@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local backup of the original app.py (git history replaces it)
+backup/
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# chefboost writes generated rules here when run from the project folder
+outputs/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
