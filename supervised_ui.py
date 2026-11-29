@@ -13,13 +13,13 @@ from sklearn.tree import export_text, plot_tree
 
 import supervised_models as sm
 from ui_helpers import (fmt_num, inject_supervised_css, kpi_cards, panel_title,
-                        render_log, section_header, short_label, show_table,
+                        pill_tabs, render_log, section_header, short_label, show_table,
                         style_ax)
+
 
 # Validated categorical order (blue, orange, aqua, yellow, magenta) — fixed order, never cycled.
 SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"]
 _GREY, _INK2 = "#94a3b8", "#475569"
-CV_OPTIONS = {"None": 0, "3 folds": 3, "5 folds": 5, "10 folds": 10}
 
 
 # ───────────────────────────── small helpers ─────────────────────────────
@@ -79,7 +79,7 @@ def _n_inputs(prep):
 def _setup(prep):
     y = prep.data[prep.target]
     task = sm.detect_task(y)
-    with st.expander("Target, features & evaluation", expanded=True):
+    with st.expander("Target and evaluation", expanded=True):
         n_cls = int(y.nunique())
         chips = [f"Target · {short_label(prep.target, 28)}", f"Task · {task}"]
         if task == "Classification":
@@ -96,23 +96,18 @@ def _setup(prep):
                 f'<span class="dm-bar-v">{v}</span></div>' for k, v in vc.items())
             st.markdown(f'<div class="dm-bars"><div class="dm-bars-t">Target distribution</div>{bars}</div>',
                         unsafe_allow_html=True)
-        _d("sup_test", 20); _d("sup_seed", 42); _d("sup_cv", "None"); _d("sup_score", "Accuracy")
-        if "sup_strat" not in st.session_state:
-            st.session_state["sup_strat"] = task == "Classification"
-        e1, e2, e3, e4, e5 = st.columns(5)
-        e1.slider("Test set size", 10, 50, step=5, format="%d%%", key="sup_test")
-        e2.number_input("Random seed", min_value=0, step=1, key="sup_seed")
-        e3.selectbox("Cross-validation", list(CV_OPTIONS), key="sup_cv",
-                     help="Extra score computed by k-fold CV on the training rows. The diagrams always use CV (5 folds if None).")
-        e4.checkbox("Stratified split", disabled=(task == "Regression"), key="sup_strat",
-                    help="Keep the class proportions identical in the training and test sets.")
+        _d("sup_test", 20); _d("sup_score", "Accuracy")
+        e1, e2 = st.columns(2)
+        e1.slider("Share of data kept for testing", 10, 50, step=5, format="%d%%", key="sup_test",
+                  help="The test data is a part of your dataset that is set aside. The model never sees it while "
+                       "learning, so its score on it shows how well the model works on new data.")
         if task == "Classification":
-            e5.selectbox("Score for diagrams & CV", ["Accuracy", "F1 (macro)"], key="sup_score")
+            e2.selectbox("Score used in the diagrams", ["Accuracy", "F1 (macro)"], key="sup_score")
         else:
-            e5.text_input("Score for diagrams & CV", "R²", disabled=True)
-        st.caption("Nothing from the test rows is ever used for fitting, filling, scaling or tuning.")
-    settings = {"test_size": st.session_state["sup_test"] / 100, "seed": int(st.session_state["sup_seed"]),
-                "cv": CV_OPTIONS[st.session_state["sup_cv"]], "stratify": bool(st.session_state["sup_strat"]),
+            e2.text_input("Score used in the diagrams", "R²", disabled=True)
+        st.caption("The test data is never used for training, filling, scaling or tuning.")
+    settings = {"test_size": st.session_state["sup_test"] / 100, "seed": 42, "cv": 0,
+                "stratify": task == "Classification",
                 "score": st.session_state["sup_score"] if task == "Classification" else "R²"}
     return task, settings
 
@@ -120,95 +115,74 @@ def _setup(prep):
 # ───────────────────────────── hyperparameters ─────────────────────────────
 def _hyperparams(k, task, prep, n_train):
     if k == "knn":
-        _d("knn_k", 5); _d("knn_metric", "Euclidean"); _d("knn_w", "Uniform"); _d("knn_p", 3)
-        a, b, c = st.columns(3)
+        _d("knn_k", 5); _d("knn_metric", "Euclidean"); _d("knn_p", 3)
+        a, b = st.columns(2)
         a.slider("Number of neighbours (k)", 1, 30, key="knn_k")
         metric = b.selectbox("Distance metric", ["Euclidean", "Manhattan", "Minkowski", "Chebyshev", "Cosine"], key="knn_metric")
-        c.selectbox("Weighting", ["Uniform", "Distance-based"], key="knn_w")
         p = 2
         if metric == "Minkowski":
             p = st.slider("Minkowski power (p)", 1, 5, key="knn_p")
-        return {"k": st.session_state["knn_k"], "metric": metric, "weights": st.session_state["knn_w"], "p": p}
+        return {"k": st.session_state["knn_k"], "metric": metric, "p": p}
 
     if k == "nb":
         _d("nb_variant", "Gaussian"); _d("nb_vs", 1e-9); _d("nb_alpha", 1.0); _d("nb_bin", 0.0)
-        a, b, c = st.columns(3)
-        variant = a.selectbox("Variant", ["Gaussian", "Bernoulli"], key="nb_variant",
-                              help="Gaussian: each feature follows a bell curve per class. Bernoulli: each feature is 0/1.")
-        if variant == "Gaussian":
-            b.select_slider("Variance smoothing", options=sm.VAR_SMOOTHING_GRID, key="nb_vs",
-                            format_func=lambda v: f"{v:g}")
-            c.caption("Adds a small fraction of the largest variance to every variance, for numerical stability.")
-        else:
-            b.select_slider("Laplace smoothing (alpha)", options=sm.NB_ALPHA_GRID, key="nb_alpha", format_func=lambda v: f"{v:g}")
-            c.number_input("Binarise threshold", step=0.1, key="nb_bin",
-                           help="Values above become 1. After z-scoring, 0 means “above average”.")
+        a, b = st.columns([1, 2])
+        variant = a.selectbox("Variant", ["Gaussian", "Bernoulli", "Categorical"], key="nb_variant")
+        b.caption({"Gaussian": "For numeric features: each feature follows a bell curve within each class.",
+                   "Bernoulli": "For yes/no (0/1) features.",
+                   "Categorical": "For features with a few distinct values. Numbers with many values are cut into 5 groups."}[variant])
+        # smoothing is set automatically (default values, or the best ones found by "Find the best settings")
         return {"variant": variant, "var_smoothing": st.session_state["nb_vs"], "alpha": st.session_state["nb_alpha"],
                 "binarize": st.session_state["nb_bin"]}
 
     if k == "c45":
-        _d("c45_depth", 4); _d("c45_sample", 1000)
-        a, b, c = st.columns(3)
+        _d("c45_depth", 4)
+        a, b = st.columns(2)
         a.text_input("Split criterion", "Gain ratio", disabled=True)
         b.slider("Max depth", 1, 15, key="c45_depth")
-        c.select_slider("Train on at most (rows)", options=[200, 500, 1000, 2000, 5000, 100000], key="c45_sample",
-                        format_func=lambda v: "all" if v == 100000 else f"{v:,}")
-        st.caption(f"chefboost is written in pure Python, so it is slow (≈ 5 s for 150 rows × 4 features, ≈ 35 s for "
-                   f"570 rows × 30 features at depth 4). Your training set has {n_train:,} rows. Its C4.5 has no "
-                   "error-based pruning: limit the depth to control overfitting.")
+        st.caption("C4.5 has no pruning, so limit the depth to control overfitting.")
         return {"max_depth": st.session_state["c45_depth"]}
 
     if k == "cart":
         crits = ["Gini", "Entropy", "Log loss"] if task == "Classification" else ["Squared error", "Absolute error"]
         if st.session_state.get("cart_crit") not in crits:
             st.session_state["cart_crit"] = crits[0]
-        _d("cart_split", "Best"); _d("cart_unl", False); _d("cart_depth", 6); _d("cart_split_n", 2)
+        _d("cart_unl", False); _d("cart_depth", 6); _d("cart_split_n", 2)
         _d("cart_leaf", 1); _d("cart_ccp", 0.0)
-        a, b, c = st.columns(3)
+        a, c = st.columns(2)
         a.selectbox("Split criterion", crits, key="cart_crit")
-        b.selectbox("Splitter", ["Best", "Random"], key="cart_split")
         unl = c.checkbox("Unlimited depth", key="cart_unl")
         d, e, f, g = st.columns(4)
         d.slider("Max depth", 1, 30, disabled=unl, key="cart_depth")
         e.slider("Min samples to split", 2, 50, key="cart_split_n")
         f.slider("Min samples per leaf", 1, 50, key="cart_leaf")
-        g.slider("Pruning strength (ccp_alpha)", 0.0, 0.1, step=0.005, key="cart_ccp")
+        g.slider("Pruning strength", 0.0, 0.1, step=0.005, key="cart_ccp")
         ss = st.session_state
-        return {"criterion": ss["cart_crit"], "splitter": ss["cart_split"], "unlimited": unl,
+        return {"criterion": ss["cart_crit"], "unlimited": unl,
                 "max_depth": ss["cart_depth"], "min_split": ss["cart_split_n"], "min_leaf": ss["cart_leaf"],
                 "ccp_alpha": ss["cart_ccp"]}
 
     if k == "reg":
-        kinds = sm.REG_KINDS_CLASSIFICATION if task == "Classification" else sm.REG_KINDS_REGRESSION
-        if st.session_state.get("reg_kind") not in kinds:
-            st.session_state["reg_kind"] = kinds[0]
-        _d("reg_alpha", 1.0); _d("reg_l1", 0.5); _d("reg_C", 1.0); _d("reg_int", True); _d("reg_iter", 1000)
-        a, b = st.columns([1.2, 2])
-        kind = a.selectbox("Model", kinds, key="reg_kind")
-        with b:
-            if kind in ("Ridge (L2)", "Lasso (L1)", "Elastic Net"):
-                st.select_slider("Regularisation strength (alpha)", options=sm.ALPHA_GRID, key="reg_alpha",
-                                 format_func=lambda v: f"{v:g}")
-                if kind == "Elastic Net":
-                    st.slider("L1 ratio", 0.0, 1.0, step=0.05, key="reg_l1")
-            elif kind == "Logistic":
-                st.select_slider("Inverse regularisation (C)", options=sm.C_GRID, key="reg_C", format_func=lambda v: f"{v:g}")
-            else:
-                st.caption("Ordinary least squares has no hyperparameter to tune.")
-        c, d = st.columns(2)
-        c.checkbox("Fit intercept", key="reg_int")
-        if kind in ("Lasso (L1)", "Elastic Net", "Logistic"):
-            d.slider("Max iterations", 100, 5000, step=100, key="reg_iter")
-        if task == "Classification":
-            st.caption("Your target is categorical, so this tab uses logistic regression (linear regression would "
-                       "treat class labels as numbers).")
-        ss = st.session_state
-        return {"kind": kind, "alpha": ss["reg_alpha"], "l1_ratio": ss["reg_l1"], "C": ss["reg_C"],
-                "intercept": ss["reg_int"], "max_iter": ss["reg_iter"]}
+        numeric = [c for c in prep.features if prep.kinds[c] == "numeric"]
+        _d("reg_kind", sm.REG_KINDS[0])
+        kind = st.selectbox("Type", sm.REG_KINDS, key="reg_kind",
+                            help="Multiple: uses all the features. Simple: uses one feature only.")
+        feature = None
+        if kind == "Simple linear regression":
+            if not numeric:
+                st.warning("Simple regression needs a numeric feature and none is available. Using all features instead.")
+                return {"kind": sm.REG_KINDS[0], "feature": None}
+            if st.session_state.get("reg_feat") not in numeric:
+                st.session_state["reg_feat"] = numeric[0]
+            feature = st.selectbox("Feature", numeric, key="reg_feat", format_func=lambda c: short_label(c, 40))
+            st.caption("Fits a line: y = b₀ + b₁·x, using this feature only.")
+        else:
+            st.caption("Uses every feature: y = b₀ + b₁·x₁ + b₂·x₂ + …")
+        return {"kind": kind, "feature": feature}
 
     if k == "mlp":
         _d("mlp_layers", 2); _d("mlp_act", "ReLU"); _d("mlp_solver", "Adam"); _d("mlp_lr", 0.001)
-        _d("mlp_epochs", 300); _d("mlp_batch", "auto"); _d("mlp_alpha", 0.0001); _d("mlp_early", n_train >= 1000)
+        _d("mlp_epochs", 300); _d("mlp_alpha", 0.0001); _d("mlp_early", n_train >= 1000)
         a, b, c = st.columns(3)
         n_layers = a.slider("Hidden layers", 1, 5, key="mlp_layers")
         b.selectbox("Activation", list(sm.MLP_ACT), key="mlp_act")
@@ -219,11 +193,10 @@ def _hyperparams(k, task, prep, n_train):
         for i in range(n_layers):
             _d(f"mlp_n{i}", 64 if i == 0 else 32)
             hidden.append(ncols[i].number_input(f"Layer {i + 1}", 1, 512, key=f"mlp_n{i}"))
-        d, e, f, g = st.columns(4)
+        d, e, g = st.columns(3)
         d.select_slider("Learning rate", options=sm.LR_GRID, key="mlp_lr", disabled=solver == "L-BFGS",
                         format_func=lambda v: f"{v:g}")
         e.slider("Max epochs", 50, 1000, step=50, key="mlp_epochs")
-        f.selectbox("Batch size", ["auto", 16, 32, 64, 128], key="mlp_batch")
         g.select_slider("L2 penalty (alpha)", options=[0.0, 0.00001, 0.0001, 0.001, 0.01], key="mlp_alpha",
                         format_func=lambda v: f"{v:g}")
         st.checkbox("Early stopping (hold out 10% of the training rows)", key="mlp_early", disabled=solver == "L-BFGS",
@@ -234,21 +207,21 @@ def _hyperparams(k, task, prep, n_train):
         st.markdown(_mlp_svg(_n_inputs(prep), hidden, n_out), unsafe_allow_html=True)
         ss = st.session_state
         return {"hidden": hidden, "activation": ss["mlp_act"], "solver": solver, "lr": ss["mlp_lr"],
-                "epochs": ss["mlp_epochs"], "batch": ss["mlp_batch"], "alpha": ss["mlp_alpha"], "early": ss["mlp_early"]}
+                "epochs": ss["mlp_epochs"], "batch": "auto", "alpha": ss["mlp_alpha"], "early": ss["mlp_early"]}
 
 
 TUNE_HELP = {
-    "knn": "Each line is a distance metric; the x-axis is k. Small k follows noise (overfitting), large k blurs the "
+    "knn": "Each line is a distance metric and the x-axis is k. A small k follows noise (overfitting) and a large k blurs the "
            "classes (underfitting). Pick the peak.",
-    "nb": "Naive Bayes has almost nothing to tune: the curves show how much the smoothing matters on your data "
-          "and whether Gaussian or Bernoulli fits it better.",
-    "c45": "Deeper trees fit the training rows better and better, but past some depth the validation score stops "
-           "improving or drops — that's where to stop.",
+    "nb": "Each chart is one version of Naive Bayes. The best version and smoothing value for your data are picked "
+          "for you.",
+    "c45": "Deeper trees fit the training rows better, but past a certain depth the validation score stops "
+           "improving or drops. Stop there.",
     "cart": "Same idea as C4.5, with both split criteria side by side.",
-    "reg": "Regularisation shrinks the coefficients. Too little → overfitting, too much → every coefficient goes "
+    "reg": "Regularisation shrinks the coefficients. Too little leads to overfitting. Too much pushes every coefficient "
            "to zero and the model underfits.",
-    "mlp": "Network size and learning rate are the two settings that matter most. This runs several small networks, "
-           "so it can take up to a minute.",
+    "mlp": "Network size and learning rate matter most. This trains several small networks, "
+           "so it can take a while.",
 }
 
 
@@ -335,7 +308,7 @@ def _confusion_plot(r):
             for j in range(n):
                 ax.text(j, i, f"{cm[i, j]}", ha="center", va="center", fontsize=8,
                         color="#ffffff" if cm[i, j] > mx * .55 else "#0f172a")
-    style_ax(ax, "Confusion matrix (test rows)", 9.5)
+    style_ax(ax, "Confusion matrix (test data)", 9.5)
     ax.grid(False)
     ax.set_facecolor("#ffffff")
     _show(fig)
@@ -349,7 +322,7 @@ def _pred_vs_actual(r):
     ax.plot([lo, hi], [lo, hi], color=_GREY, ls="--", lw=1.2)
     ax.annotate("perfect prediction", (hi, hi), textcoords="offset points", xytext=(-4, -12), ha="right", fontsize=7.5, color=_INK2)
     ax.set_xlabel("Actual", fontsize=8.5, color=_INK2); ax.set_ylabel("Predicted", fontsize=8.5, color=_INK2)
-    style_ax(ax, "Predicted vs actual (test rows)", 9.5)
+    style_ax(ax, "Predicted vs actual (test data)", 9.5)
     _show(fig)
 
 
@@ -371,7 +344,7 @@ def _generic_panel(r):
     if r["task"] == "Classification":
         rep = sm.per_class_report(r["y_te"], r["y_pred"], r["labels"])
         if len(rep) <= 15:
-            _hbars(rep.set_index("Class")["F1"], "F1-score per class (test rows)", "F1")
+            _hbars(rep.set_index("Class")["F1"], "F1-score per class (test data)", "F1")
         else:
             panel_title("Per-class scores")
             show_table(rep)
@@ -381,7 +354,7 @@ def _generic_panel(r):
         ax.hist(res, bins=min(30, max(8, int(np.sqrt(len(res))))), color=SERIES[0], edgecolor="white", linewidth=.5)
         ax.axvline(0, color=_GREY, ls="--", lw=1.2)
         ax.set_xlabel("prediction − actual", fontsize=8.5, color=_INK2)
-        style_ax(ax, "Residuals (test rows)", 9.5)
+        style_ax(ax, "Residuals (test data)", 9.5)
         _show(fig)
 
 
@@ -419,53 +392,18 @@ def _algo_panel(r):
         _generic_panel(r)
 
 
-def _knn_plot(r, ex):
-    Xt, xq, nb, y_tr = ex["Xt_tr"], ex["xq"], ex["neighbours"], ex["y_tr"]
-    if Xt.shape[1] < 2:
-        return
-    pca = PCA(n_components=2, random_state=0).fit(Xt)
-    P, q = pca.transform(Xt), pca.transform(xq.reshape(1, -1))[0]
-    rng = np.random.default_rng(0)
-    show = np.arange(len(P)) if len(P) <= 2500 else np.unique(np.r_[rng.choice(len(P), 2500, replace=False), nb])
-    fig, ax = plt.subplots(figsize=(8.0, 4.6))
-    if r["task"] == "Classification":
-        counts = pd.Series(y_tr).value_counts()
-        top = list(counts.index[:3])
-        for c_i, cls in enumerate(top):
-            m = show[np.asarray(y_tr)[show] == cls]
-            ax.scatter(P[m, 0], P[m, 1], s=10, color=SERIES[c_i], alpha=.45, label=short_label(cls, 14), lw=0)
-        rest = show[~np.isin(np.asarray(y_tr)[show], top)]
-        if len(rest):
-            ax.scatter(P[rest, 0], P[rest, 1], s=10, color=_GREY, alpha=.4, label="other classes", lw=0)
-    else:
-        sc = ax.scatter(P[show, 0], P[show, 1], s=10, c=np.asarray(y_tr, dtype=float)[show], cmap="Blues", alpha=.6, lw=0)
-        fig.colorbar(sc, ax=ax, shrink=.8).ax.tick_params(labelsize=7)
-    ax.scatter(P[nb, 0], P[nb, 1], s=70, facecolor="none", edgecolor="#0f172a", lw=1.4, label=f"{len(nb)} nearest")
-    for j in nb:
-        ax.plot([q[0], P[j, 0]], [q[1], P[j, 1]], color="#0f172a", lw=.6, alpha=.35)
-    ax.scatter([q[0]], [q[1]], s=180, marker="*", color="#0f172a", edgecolor="white", lw=1.2, zorder=5, label="test row")
-    ax.legend(fontsize=7.5, frameon=False, loc="best")
-    style_ax(ax, "Training rows projected on 2 principal components", 9.5)
-    _show(fig)
-    st.caption("PCA squeezes all inputs into 2 dimensions, so the circled neighbours may not look like the closest "
-               "points on screen — the distances in the table are the real ones.")
-
-
-# ───────────────────────────── results ─────────────────────────────
 def _results(r, params, fp):
     task, key = r["task"], r["key"]
     if r["fp"] != fp:
-        st.warning("These results come from different data or split settings — train again to refresh them.")
+        st.warning("These results use different data or split settings. Train again to refresh them.")
     elif r["params"] != params:
-        st.caption("You changed the hyperparameters since this training — click Train to update the results.")
+        st.caption("You changed the hyperparameters since training. Click Train to update the results.")
     sub_tr = {k: f"train {fmt_num(v, 3)}" for k, v in r["metrics_train"].items()}
     kpi_cards([(k, fmt_num(v, 3), sub_tr[k]) for k, v in r["metrics"].items()])
-    chips = [f"fitted in {r['fit_time']:.3f} s", f"{len(r['X_tr']):,} train / {len(r['X_te']):,} test rows"]
-    if r["cv"]:
-        chips.append(f"{r['cv']['folds']}-fold CV {r['cv']['metric']} {r['cv']['mean']:.3f} ± {r['cv']['std']:.3f}")
+    chips = [f"{len(r['X_tr']):,} training rows", f"{len(r['X_te']):,} test examples"]
     st.markdown("".join(f'<span class="dm-chip">{html.escape(c)}</span>' for c in chips), unsafe_allow_html=True)
     for n in r["notes"]:
-        st.caption(f"⚠ {n}")
+        st.caption(n)
 
     c1, c2 = st.columns(2)
     with c1:
@@ -490,32 +428,6 @@ def _results(r, params, fp):
         with st.expander("Scores per class", expanded=False):
             show_table(sm.per_class_report(r["y_te"], r["y_pred"], r["labels"]))
 
-    # explanation of a single prediction
-    st.markdown('<div class="dm-subhead">How the model made one prediction</div>', unsafe_allow_html=True)
-    n_te = len(r["X_te"])
-    wrong = [i for i in range(n_te) if str(r["y_pred"][i]) != str(r["y_te"].iloc[i])] if task == "Classification" else []
-    a, b = st.columns([1, 3])
-    idx = a.number_input("Test row", 0, n_te - 1, 0, key=f"exp_{key}_{n_te}")
-    if wrong:
-        b.caption("Wrongly predicted test rows: " + ", ".join(map(str, wrong[:20])) + ("…" if len(wrong) > 20 else ""))
-    try:
-        ex = sm.explain(r, int(idx))
-        e1, e2 = st.columns([1.15, 1]) if (ex["table"] is not None or key == "knn") else (st.container(), None)
-        with e1:
-            render_log(ex["lines"], height=360)
-        if e2 is not None:
-            with e2:
-                if ex["table"] is not None:
-                    show_table(ex["table"])
-        if ex.get("table2") is not None:
-            show_table(ex["table2"])
-        if key == "knn":
-            kc, _ = st.columns([1.7, 1])
-            with kc:
-                _knn_plot(r, ex["extra"])
-    except Exception as e:  # never break the page for an explanation
-        st.info(f"No explanation available for this row ({e}).")
-
     st.markdown('<div class="dm-subhead">Training log</div>', unsafe_allow_html=True)
     render_log(r["log"])
 
@@ -530,44 +442,62 @@ def _algo_tab(algo, prep, task, settings, fp):
         f'<div class="dm-algo-best"><span>Best for</span>{best}</div></div>', unsafe_allow_html=True)
     if k in sm.CLASSIFICATION_ONLY and task == "Regression":
         st.warning(f"{algo['name']} only handles classification and your target is continuous. Use k-NN, CART, "
-                   "Regression or MLP — or turn the target into classes in “Target & data types”.")
+                   "Linear regression or MLP, or turn the target into classes in “Target & data types”.")
         return
+
+    if k in sm.REGRESSION_ONLY and task == "Classification":
+        st.warning(f"{algo['name']} needs a numeric target, but yours is categorical. Use k-NN, Naive Bayes, "
+                   "C4.5, CART or MLP, or choose a numeric target in “Target & data types”.")
+        return
+
+    pending = st.session_state.pop(f"pending_{k}", None)      # best values found by the last search
+    if pending:
+        _apply(pending)
 
     n_train = int(len(prep.data) * (1 - settings["test_size"]))
     with st.expander("Hyperparameters", expanded=True):
         params = _hyperparams(k, task, prep, n_train)
 
-    with st.expander("Help me choose the hyperparameters (diagram)", expanded=True):
-        st.caption(TUNE_HELP[k])
-        if st.button("Compute the diagram", key=f"tune_btn_{k}"):
-            bar = st.progress(0.0, text="Cross-validating on the training rows…")
-            try:
-                charts = sm.tune(k, params, task, prep, settings, progress=lambda f: bar.progress(min(float(f), 1.0)))
-                st.session_state[f"tune_{k}"] = {"fp": fp, "charts": charts}
-            except Exception as e:
-                st.error(f"Could not compute the diagram: {e}")
-            bar.empty()
-        t = st.session_state.get(f"tune_{k}")
-        if t:
-            if t["fp"] != fp:
-                st.caption("⚠ Computed with different data or split settings — recompute to refresh.")
-            for i, ch in enumerate(t["charts"]):
-                g1, g2 = st.columns([2.3, 1], gap="large")
-                with g1:
-                    _plot_curve(ch)
-                with g2:
-                    b = ch["best"]
-                    score = f" → {ch['score']} {b['score']:.3f}" if b.get("score") is not None else ""
-                    st.markdown(f'<div class="dm-best">Best: <b>{html.escape(b["label"])}</b>{html.escape(score)}</div>',
-                                unsafe_allow_html=True)
-                    st.button("Use these values", key=f"use_{k}_{i}", on_click=_apply, args=(b["set"],),
-                              width="stretch", help="Copies the best values into the hyperparameters above.")
-                    st.caption(ch["note"])
+    if k != "reg":
+        with st.expander("Find good hyperparameters", expanded=True):
+            st.caption(TUNE_HELP[k])
+            if st.button("Find the best settings", key=f"tune_btn_{k}",
+                         help="Tests many values on the training data and fills in the best ones above."):
+                bar = st.progress(0.0, text="Testing different values on the training data…")
+                try:
+                    charts = sm.tune(k, params, task, prep, settings, progress=lambda f: bar.progress(min(float(f), 1.0)))
+                    st.session_state[f"tune_{k}"] = {"fp": fp, "charts": charts}
+                    if k == "nb":      # the charts are alternatives: keep the best one
+                        pick = [max(charts, key=lambda c: c["best"]["score"])]
+                    else:              # the charts tune different settings: keep them all
+                        pick = charts
+                    st.session_state[f"pending_{k}"] = {key_: v for c in pick for key_, v in c["best"]["set"].items()}
+                    bar.empty()
+                    st.rerun()
+                except Exception as e:
+                    bar.empty()
+                    st.error(f"Could not compute the diagram: {e}")
+            t = st.session_state.get(f"tune_{k}")
+            if t:
+                if t["fp"] != fp:
+                    st.caption("Computed with different data or split settings. Run it again to refresh.")
+                else:
+                    st.caption("The best values have been filled in above.")
+                for ch in t["charts"]:
+                    g1, g2 = st.columns([2.3, 1], gap="large")
+                    with g1:
+                        _plot_curve(ch)
+                    with g2:
+                        b = ch["best"]
+                        score = f": {ch['score']} {b['score']:.3f}" if b.get("score") is not None else ""
+                        st.markdown(f'<div class="dm-best">Best: <b>{html.escape(b["label"])}</b>{html.escape(score)}</div>',
+                                    unsafe_allow_html=True)
+                        st.caption(ch["note"])
 
     if st.button(f"Train {algo['name']}", key=f"run_{k}", type="primary"):
         with st.spinner(f"Training {algo['name']}…"):
             try:
-                r = sm.train_model(k, params, task, prep, dict(settings, c45_sample=st.session_state.get("c45_sample")))
+                r = sm.train_model(k, params, task, prep, settings)
                 r["fp"] = fp
                 st.session_state.setdefault("sup_results", {})[k] = r
             except Exception as e:
@@ -586,36 +516,37 @@ def _comparison(task, fp):
     st.markdown('<div class="dm-subhead">Model comparison</div>', unsafe_allow_html=True)
     results = [r for r in st.session_state.get("sup_results", {}).values() if r["fp"] == fp and r["task"] == task]
     if not results:
-        st.caption("Train at least one model to compare them here (same data and split for all).")
+        st.caption("Train at least one model to compare results here. All models use the same data and split.")
         return
     main = sm.MAIN_METRIC[task]
     rows = []
     for r in results:
         row = {"Algorithm": r["name"], **{k: round(v, 4) for k, v in r["metrics"].items()},
                f"Train {main}": round(r["metrics_train"][main], 4),
-               "CV": f"{r['cv']['mean']:.3f} ± {r['cv']['std']:.3f}" if r["cv"] else "—",
-               "Time (s)": round(r["fit_time"], 2)}
+               }
         rows.append(row)
     table = pd.DataFrame(rows).sort_values(main, ascending=False).reset_index(drop=True)
     c1, c2 = st.columns([1.4, 1])
     with c1:
         show_table(table)
         best = table.iloc[0]
-        st.success(f"Best on the test rows: **{best['Algorithm']}** ({main} {best[main]:.3f}).")
+        st.success(f"Best on the test data: **{best['Algorithm']}** ({main} {best[main]:.3f}).")
     with c2:
-        _hbars(table.set_index("Algorithm")[main], f"{main} on the test rows", main)
+        _hbars(table.set_index("Algorithm")[main], f"{main} on the test data", main)
 
 
 # ───────────────────────────── entry point ─────────────────────────────
 def render_supervised(prep, step_no=4):
     inject_supervised_css()
     section_header("Supervised learning",
-                   "Tune an algorithm, train it, and see step by step how it reached its predictions.",
+                   "Choose an algorithm, adjust its settings, train it, and see how it makes predictions.",
                    step_no, "sec-model")
     task, settings = _setup(prep)
     fp = f"{prep.sig}|{settings['test_size']}|{settings['seed']}|{settings['stratify']}|{settings['cv']}|{settings['score']}"
-    tabs = st.tabs([a["name"] for a in sm.ALGOS])
+    tabs = pill_tabs([a["name"] for a in sm.ALGOS], "algo_tabs")
     for tab, algo in zip(tabs, sm.ALGOS):
         with tab:
             _algo_tab(algo, prep, task, settings, fp)
     _comparison(task, fp)
+
+__version__ = "7"

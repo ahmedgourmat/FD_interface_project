@@ -16,6 +16,7 @@ by ``apply_row_ops``.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import html
 from dataclasses import dataclass
@@ -65,14 +66,19 @@ def column_kind(s: pd.Series) -> str:
 
 
 def clean_categorical(s: pd.Series) -> pd.Series:
-    """Object column of plain strings (1.0 → '1') with np.nan for missing — what sklearn & chefboost expect."""
+    """Object column of plain strings (1.0 → '1') with np.nan for missing — what sklearn & chefboost expect.
+
+    Works on the distinct values only, so it stays fast on large columns."""
     def _f(v):
-        if v is None or (not isinstance(v, str) and pd.isna(v)):
-            return np.nan
         if isinstance(v, (float, np.floating)) and float(v).is_integer():
             return str(int(v))
         return str(v)
-    return pd.Series([_f(v) for v in s], index=s.index, dtype=object)
+    missing = s.isna()
+    out = s.astype(object).where(~missing, None)
+    mapping = {v: _f(v) for v in pd.unique(out[~missing])}
+    out = out.map(mapping).astype(object)
+    out[missing.to_numpy()] = np.nan
+    return out
 
 
 def _signature(df: pd.DataFrame, target: str, name: str) -> str:
@@ -287,28 +293,67 @@ def _goto(pp, i):
     pp["ver"] += 1
 
 
+def _edit(pp, i):
+    """Re-open one validated step without losing the others: remember where the user was and come back to it."""
+    if pp.get("resume") is None:
+        pp["resume"] = {"step": pp["step"], "done": pp["done"], "recipe": copy.deepcopy(pp["recipe"])}
+    pp["step"] = i
+    pp["done"] = False
+    pp["ver"] += 1
+
+
+def _after_edit(r):
+    """Where to go once an edit is saved: the summary if every step was already validated, otherwise
+    back to the step the user had reached (later steps were never validated)."""
+    if r["done"] or r["step"] >= STEP_INDEX["summary"]:
+        return STEP_INDEX["summary"], False
+    return r["step"], r["done"]
+
+
+def _frontier(pp):
+    """(number of validated steps, is everything finished) — ignoring a step that is being edited."""
+    r = pp.get("resume")
+    return (r["step"], r["done"]) if r else (pp["step"], pp["done"])
+
+
 def _stepper(pp):
     cells = []
+    front, all_done = _frontier(pp)
+    cur = -1 if pp["done"] else pp["step"]
     for i, (_, title) in enumerate(STEPS):
-        state = "done" if (i < pp["step"] or pp["done"]) else ("cur" if i == pp["step"] else "")
+        state = "cur" if i == cur else ("done" if (i < front or all_done) else "")
         mark = "✓" if state == "done" else str(i + 1)
         cells.append(f'<div class="pp-step {state}"><span class="n">{mark}</span><span class="t">{title}</span></div>')
     st.markdown('<div class="pp-stepper">' + "".join(cells) + "</div>", unsafe_allow_html=True)
 
 
 def _done_rows(pp):
-    last = len(STEPS) if pp["done"] else pp["step"]
+    front, all_done = _frontier(pp)
+    last = len(STEPS) if all_done else front
     for i in range(last):
+        if pp.get("resume") and i == pp["step"] and not pp["done"]:
+            continue                      # this one is open for editing below
         key, title = STEPS[i]
         c1, c2 = st.columns([8, 1])
         c1.markdown(f'<div class="pp-done"><b>✓ {title}</b><span>{html.escape(pp["summary"].get(key, ""))}</span></div>',
                     unsafe_allow_html=True)
         if c2.button("Edit", key=f"pp_edit_{i}", width="stretch"):
-            _goto(pp, i)
+            _edit(pp, i)
             st.rerun()
 
 
-def _nav(pp, key, label="Validate & continue →"):
+def _nav(pp, key, label="Validate and continue"):
+    r = pp.get("resume")
+    if r:       # editing one step: save and return to where the user was, or cancel
+        c1, c2, _ = st.columns([1, 2.2, 3.5])
+        if c1.button("Cancel", key=f"pp_cancel_{key}", width="stretch"):
+            pp["recipe"] = r["recipe"]
+            pp["step"], pp["done"], pp["resume"] = r["step"], r["done"], None
+            pp["ver"] += 1
+            st.rerun()
+        to_summary = _after_edit(r)[0] == STEP_INDEX["summary"] and key != "summary"
+        return c2.button("Save and go to summary" if to_summary else ("Save changes" if label == "Validate and continue" else label),
+                         type="primary", key=f"pp_ok_{key}", width="stretch")
     c1, c2, _ = st.columns([1, 1.7, 4])
     if c1.button("← Back", key=f"pp_back_{key}", disabled=pp["step"] == 0, width="stretch"):
         _goto(pp, pp["step"] - 1)
@@ -319,7 +364,12 @@ def _nav(pp, key, label="Validate & continue →"):
 def _advance(pp, key, summary, log_lines):
     pp["summary"][key] = summary
     pp["log"][key] = log_lines
-    pp["step"] += 1
+    r = pp.get("resume")
+    if r:       # back to where the user was: the other steps keep their validation
+        pp["step"], pp["done"] = _after_edit(r)
+        pp["resume"] = None
+    else:
+        pp["step"] += 1
     pp["ver"] += 1
     st.rerun()
 
@@ -338,8 +388,8 @@ def _chips(items):
 def _step_columns(df_in, pp, target):
     rec = pp["recipe"]
     _card("Step 1 · Choose the columns to keep",
-          "Untick every column the models should <b>not</b> use: identifiers, free text, columns that leak the "
-          "answer, or anything you know is irrelevant. The notes column flags likely candidates.")
+          "Untick the columns the models should <b>not</b> use, such as identifiers, free text, columns that give away the "
+          "answer, or anything irrelevant. The notes column flags likely candidates.")
     feats = [c for c in df_in.columns if c != target]
     n = len(df_in)
     nun = df_in.nunique(dropna=True)
@@ -349,9 +399,9 @@ def _step_columns(df_in, pp, target):
         kind = column_kind(s)
         miss = s.isna().mean()
         if kind == "datetime":
-            note = "Dates can't be used directly — drop it"
+            note = "Dates can't be used directly. Drop this column."
         elif nun[c] <= 1:
-            note = "Constant — carries no information"
+            note = "Constant, so it carries no information"
         elif n > 20 and nun[c] >= 0.95 * n and not pd.api.types.is_float_dtype(s):
             note = "Looks like an identifier"
         elif miss > 0.5:
@@ -392,7 +442,7 @@ def _step_columns(df_in, pp, target):
         if not kept:
             st.error("Keep at least one feature column.")
         elif bad_dates:
-            st.error("Date columns can't be fed to the models: untick "
+            st.error("Date columns can't be used by the models. Untick "
                      + ", ".join(f"`{c}`" for c in bad_dates)
                      + " (or convert them in “Column types” above).")
         else:
@@ -408,8 +458,8 @@ def _step_columns(df_in, pp, target):
 def _step_duplicates(df_in, pp, target):
     rec = pp["recipe"]
     _card("Step 2 · Duplicate rows",
-          "Identical rows add no information, over-weight some observations, and can end up in both the "
-          "training and the test set — which inflates the score.")
+          "Identical rows add no new information, give some observations extra weight, and can land in both the "
+          "training and test sets, which inflates the score.")
     dup = df_in.duplicated(keep="first")
     n_dup = int(dup.sum())
     remove = False
@@ -427,7 +477,7 @@ def _step_duplicates(df_in, pp, target):
     conflict = int((df_in.duplicated(subset=feats, keep=False) & ~df_in.duplicated(keep=False)).sum())
     if conflict:
         st.info(f"{conflict:,} row(s) share identical features but have a different target. They are not duplicates, "
-                "so they stay — but no model can get all of them right.")
+                "so they stay, but no model can get all of them right.")
     if _nav(pp, "duplicates"):
         rec["dedup"] = remove
         log = ["## Step 2 · Duplicates",
@@ -456,7 +506,7 @@ def _missing_plot(before: pd.Series, after: pd.Series, kind: str, name: str):
         ax.bar(x, f.values, bottom=o.values, color=_ORANGE, width=.62, label="filled")
         ax.set_xticks(x)
         ax.set_xticklabels([short_label(c, 12) for c in cats], rotation=25, ha="right", fontsize=7.5)
-    style_ax(ax, f"{short_label(name, 34)} — observed vs filled values")
+    style_ax(ax, f"{short_label(name, 34)} (observed vs filled values)")
     ax.legend(fontsize=7.5, frameon=False)
     fig.tight_layout()
     st.pyplot(fig)
@@ -466,8 +516,8 @@ def _missing_plot(before: pd.Series, after: pd.Series, kind: str, name: str):
 def _step_missing(df_in, pp, target):
     rec = pp["recipe"]
     _card("Step 3 · Missing values",
-          "Pick how each incomplete column is filled. <b>Mean and median exist only for numeric columns</b> — text "
-          "categories have no average, so they can only use the mode (most frequent value), a constant, or drop the rows.")
+          "Choose how each incomplete column is filled. <b>Mean and median only work on numeric columns.</b> Text "
+          "columns can use the mode (most frequent value), a constant, or have their rows dropped.")
     n_tgt = int(df_in[target].isna().sum())
     if n_tgt:
         st.warning(f"{n_tgt:,} row(s) have no value for the target `{target}`. A target can't be guessed, "
@@ -548,7 +598,7 @@ def _step_missing(df_in, pp, target):
             pn.caption("Orange = the values that will be filled in. Filling many values with the mean or the "
                        "median creates a spike at that value and shrinks the spread of the column.")
         else:
-            st.caption("Rows with a missing value in this column will be removed — nothing is filled.")
+            st.caption("Rows with a missing value in this column will be removed. Nothing is filled.")
 
     if _nav(pp, "missing"):
         rec["missing"] = current
@@ -564,7 +614,7 @@ def _step_missing(df_in, pp, target):
                 v = fill_value(base[c], m["strategy"], m["value"])
                 shown = fmt_num(v) if column_kind(base[c]) == "numeric" else repr(v)
                 log.append(f"- `{c}`: {NUM_FILL.get(m['strategy'], m['strategy']).lower()} "
-                           f"({shown} on all rows — recomputed on the training split at training time)")
+                           f"({shown} on all rows, recomputed on the training split at training time)")
         summ = "nothing to fill" if not current else f"{len(current)} column(s) handled"
         _advance(pp, "missing", summ + (f", {n_tgt} row(s) without target removed" if n_tgt else ""), log)
 
@@ -573,14 +623,14 @@ def _step_missing(df_in, pp, target):
 def _step_encoding(df_in, pp, target):
     rec = pp["recipe"]
     _card("Step 4 · Encode text columns",
-          "Most models only understand numbers. <b>One-hot</b> creates one 0/1 column per category — safe, no fake order. "
-          "<b>Label</b> replaces each category by an integer — compact, but implies an order (fine for trees). "
-          "C4.5 reads the categories directly, so it ignores this step.")
+          "Most models need numbers. <b>One-hot</b> creates one 0/1 column per category and adds no false order. "
+          "<b>Label</b> replaces each category with an integer, which is compact but implies an order (fine for trees). "
+          "C4.5 reads categories directly, so this step doesn't affect it.")
     feats = [c for c in df_in.columns if c != target]
     cats = [c for c in feats if column_kind(df_in[c]) == "categorical"]
     current = {}
     if not cats:
-        st.success("Every feature is already numeric — nothing to encode.")
+        st.success("Every feature is already numeric, so there is nothing to encode.")
     else:
         h = st.columns([2.4, 1, 3, 2.6])
         for col_, t in zip(h, ["Column", "Categories", "Most frequent values", "Encoding"]):
@@ -620,9 +670,9 @@ def _step_encoding(df_in, pp, target):
 def _step_scaling(df_in, pp, target):
     rec = pp["recipe"]
     _card("Step 5 · Normalisation",
-          "Put features on a comparable scale. <b>k-NN, MLP and regularised regression need it</b> — otherwise the "
-          "column with the biggest numbers dominates distances and gradients. Trees (C4.5, CART) are not affected, "
-          "so they keep the original units (their rules stay readable).")
+          "Put features on a comparable scale. <b>k-NN, MLP and regularised regression need this</b>, otherwise the "
+          "columns with the largest values dominate. Trees (C4.5, CART) aren't affected, "
+          "so they keep the original units and their rules stay readable.")
     raw_feats = [c for c in pp["recipe_cols"] if c != target]
     num = [c for c in raw_feats if c in df_in.columns and pd.api.types.is_numeric_dtype(df_in[c])
            and (pp["kinds"][c] == "numeric" or rec["encoding"].get(c) == "ordinal")]
@@ -651,8 +701,12 @@ def _step_scaling(df_in, pp, target):
 
         insp = st.selectbox("Inspect a column", num, format_func=lambda c: short_label(c, 40), key="pp_sc_inspect")
         after = _scale_series(df_in[insp], current[insp])
+        def _rng(x):
+            d_ = x.dropna().astype(float)
+            return f"{d_.min():.3g} to {d_.max():.3g}"
         fig, (a1, a2) = plt.subplots(1, 2, figsize=(7.6, 2.6))
-        for ax, s, title, color in ((a1, df_in[insp], "Before", _BLUE), (a2, after, f"After · {SCALERS[current[insp]]}", _ORANGE)):
+        for ax, s, title, color in ((a1, df_in[insp], f"Before: {_rng(df_in[insp])}", _BLUE),
+                                    (a2, after, f"After ({SCALERS[current[insp]].split(' ')[0]}): {_rng(after)}", _ORANGE)):
             d = s.dropna().astype(float)
             ax.hist(d, bins=min(30, max(8, int(np.sqrt(max(len(d), 1))))), color=color, edgecolor="white", linewidth=.5)
             style_ax(ax, title)
@@ -660,7 +714,8 @@ def _step_scaling(df_in, pp, target):
         pc, pn = st.columns([1.6, 1], gap="large")
         pc.pyplot(fig)
         plt.close(fig)
-        pn.caption("The shape of the distribution never changes — only its position and spread (look at the x-axis).")
+        pn.caption("Both charts have the same shape. Only the numbers on the x-axis change. "
+                   "With Min-Max the smallest value becomes 0 and the largest becomes 1.")
 
     if _nav(pp, "scaling"):
         rec["scaling"] = current
@@ -692,19 +747,20 @@ def _summary_body(df, pp, target, final):
     show_table(final.head(50))
     panel_title("Pipeline log")
     render_log(_all_log(pp, df, target))
-    st.info("**No data leakage.** The values above are computed on all rows so you can check them. When you train a "
-            "model, the data is split first; means, medians, modes, encoders and scalers are then learned on the "
-            "**training rows only** and re-applied unchanged to the test rows.")
+    st.info("**No data leakage.** The values above use all rows so you can check them. When you train a "
+            "model, the data is split first. Means, medians, modes, encoders and scalers are then learned on the "
+            "**training rows only** and applied unchanged to the test data.")
 
 
 def _step_summary(df, pp, target):
     _card("Step 6 · Review and finish",
-          "Check the final dataset and the list of everything that was done. Go back to any step to change it.")
+          "Review the final dataset and the list of changes. You can go back to any step.")
     final = data_through(df, pp["recipe"], target, len(STEPS))
     _summary_body(df, pp, target, final)
-    if _nav(pp, "summary", "Finish → go to the models"):
+    if _nav(pp, "summary", "Finish and go to models"):
         pp["summary"]["summary"] = f"{len(final):,} rows × {final.shape[1] - 1} features ready"
         pp["done"] = True
+        pp["resume"] = None
         pp["ver"] += 1
         st.rerun()
 
@@ -714,7 +770,7 @@ def run_preprocessing_pipeline(df: pd.DataFrame, target: str | None, file_name: 
     """Render the pipeline. Returns a PrepResult once the user has validated every step, else None."""
     inject_supervised_css()
     section_header("Pre-processing pipeline",
-                   "Validate each step before the next one unlocks — you stay in control of every change.",
+                   "Validate each step to unlock the next one.",
                    step_no, "sec-prep")
     if target is None or target not in df.columns:
         st.info("Choose the **target column** (what to predict) in *Target & data types* above to start pre-processing.")
@@ -730,14 +786,14 @@ def run_preprocessing_pipeline(df: pd.DataFrame, target: str | None, file_name: 
     if not pp["started"]:
         st.markdown(
             '<div class="pp-card"><div class="h">Prepare the data for the models</div>'
-            '<div class="p">You will go through six steps. Each one shows what it changes; nothing is applied '
+            '<div class="p">Prepare the data in six steps. Each step shows what it changes, and nothing is applied '
             'until you click <b>Validate</b>.</div><ol>'
-            '<li><b>Columns</b> — drop the columns you don\'t need</li>'
-            '<li><b>Duplicates</b> — remove repeated rows</li>'
-            '<li><b>Missing values</b> — mean / median / mode / constant (mode only for text)</li>'
-            '<li><b>Encoding</b> — turn text categories into numbers</li>'
-            '<li><b>Normalisation</b> — Min-Max, Z-score or Robust, per column</li>'
-            '<li><b>Summary</b> — review the result and the full log</li></ol></div>',
+            '<li><b>Columns</b>: drop the ones you don\'t need</li>'
+            '<li><b>Duplicates</b>: remove repeated rows</li>'
+            '<li><b>Missing values</b>: fill with mean, median, mode or a constant, or drop rows</li>'
+            '<li><b>Encoding</b>: turn text categories into numbers</li>'
+            '<li><b>Normalisation</b>: Min-Max, Z-score or Robust, per column</li>'
+            '<li><b>Summary</b>: review the result and the full log</li></ol></div>',
             unsafe_allow_html=True,
         )
         if st.button("Start pre-processing", type="primary", key="pp_start"):
@@ -745,8 +801,19 @@ def run_preprocessing_pipeline(df: pd.DataFrame, target: str | None, file_name: 
             st.rerun()
         return None
 
+    # after an edit, columns can have missing values that no later step has handled yet: ask the user
+    if pp.get("resume") is None and (pp["done"] or pp["step"] > STEP_INDEX["missing"]):
+        d2 = data_through(df, pp["recipe"], target, STEP_INDEX["missing"])
+        unhandled = [c for c in d2.columns if c != target and d2[c].isna().any() and c not in pp["recipe"]["missing"]]
+        if unhandled:
+            _edit(pp, STEP_INDEX["missing"])
+            pp["notice"] = ("Your change left missing values in " + ", ".join(f"`{c}`" for c in unhandled[:5])
+                            + (" …" if len(unhandled) > 5 else "") + ". Choose how to fill them, then save.")
+
     _stepper(pp)
     _done_rows(pp)
+    if pp.get("notice"):
+        st.info(pp.pop("notice"))
 
     if not pp["done"]:
         key = STEPS[pp["step"]][0]
@@ -773,12 +840,15 @@ def run_preprocessing_pipeline(df: pd.DataFrame, target: str | None, file_name: 
     rows, _ = apply_row_ops(df, pp["recipe"], target, len(STEPS))
     features = [c for c in rows.columns if c != target]
     final = preview_transform(rows, pp["recipe"], target, len(STEPS))
+    pp["summary"]["summary"] = f"{len(final):,} rows × {final.shape[1] - 1} features ready"
     with st.expander("Final dataset & pipeline log", expanded=False):
         _summary_body(df, pp, target, final)
-    st.success("Pre-processing validated — the models below use this pipeline.")
+    st.success("Pre-processing validated. The models below use this pipeline.")
     return PrepResult(
         data=rows[features + [target]], target=target, features=features,
         kinds={c: column_kind(rows[c]) for c in features}, recipe=pp["recipe"],
         preview=final, sig=f"{sig}-{hashlib.md5(repr(pp['recipe']).encode()).hexdigest()[:8]}",
         log=_all_log(pp, df, target),
     )
+
+__version__ = "9"

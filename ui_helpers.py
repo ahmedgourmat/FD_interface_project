@@ -72,6 +72,26 @@ def keyed_container(key):
         return st.container()
 
 
+def pill_tabs(labels, key):
+    """Row of card buttons with one pane per label (replaces st.tabs: no underline).
+
+    Returns one container per label, like st.tabs. Only the chosen pane is shown."""
+    sel = f"{key}_sel"
+    if st.session_state.get(sel) not in labels:
+        st.session_state[sel] = labels[0]
+    chosen = st.session_state[sel]
+    with keyed_container(f"pilltabs_{key}"):
+        for col, name in zip(st.columns(len(labels), gap="small"), labels):
+            if col.button(name, key=f"{key}_btn_{name}", type="primary" if name == chosen else "secondary",
+                          width="stretch"):
+                st.session_state[sel] = name
+                st.rerun()
+    hidden = [f".st-key-{key}_pane{i}" for i, name in enumerate(labels) if name != chosen]
+    if hidden:
+        st.markdown(f"<style>{','.join(hidden)} {{ display: none !important; }}</style>", unsafe_allow_html=True)
+    return [keyed_container(f"{key}_pane{i}") for i in range(len(labels))]
+
+
 def section_header(title, subtitle="", step=None, anchor=None):
     step_html = f'<span class="sec-step">{step:02d}</span>' if step else ""
     id_attr = f' id="{anchor}"' if anchor else ""
@@ -144,13 +164,13 @@ _SUP_CSS = """
            background: #f6fbf8; border: 1px solid rgba(47,158,95,.22); font-size: 13.5px; }
 .pp-done b { color: #1f7a48 !important; white-space: nowrap; }
 .pp-done span { color: var(--ink-2) !important; }
-.dm-log { font-family: 'Chivo Mono', monospace; font-size: 12.5px; line-height: 1.7; background: #0f172a;
+.dm-log { font-family: 'Chivo Mono', monospace; font-size: 12.5px; line-height: 1.7; background: #ffffff; border: 1px solid var(--line);
           border-radius: 14px; padding: 16px 18px; white-space: pre-wrap; max-height: 480px; overflow: auto; }
-.dm-log, .dm-log * { color: #e2e8f0 !important; }
-.dm-log .h { color: #93c5fd !important; font-weight: 700; }
-.dm-log .ok { color: #86efac !important; }
-.dm-log .w { color: #fcd34d !important; }
-.dm-log .m { color: #94a3b8 !important; }
+.dm-log, .dm-log * { color: #334155 !important; }
+.dm-log .h { color: #2b6cb0 !important; font-weight: 700; }
+.dm-log .ok { color: #1f7a48 !important; }
+.dm-log .w { color: #b7791f !important; }
+.dm-log .m { color: #64748b !important; }
 .dm-kpi.on .v { color: var(--ink) !important; }
 .dm-kpi .s { font-size: 12px; color: var(--ink-3) !important; margin-top: 2px; }
 .dm-best { display: inline-flex; gap: 8px; align-items: center; padding: 8px 14px; border-radius: 12px;
@@ -208,3 +228,5 @@ def fmt_num(v, digits=4):
     if float(v).is_integer() and abs(v) >= 1:
         return f"{int(v):,}"
     return f"{v:.{digits}g}"
+
+__version__ = "8"

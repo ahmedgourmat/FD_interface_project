@@ -26,15 +26,15 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.exceptions import ConvergenceWarning
-from sklearn.linear_model import (ElasticNet, Lasso, LinearRegression,
-                                  LogisticRegression, Ridge)
+from sklearn.linear_model import LinearRegression
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score, get_scorer,
                              mean_absolute_error, mean_squared_error,
                              precision_recall_fscore_support, precision_score,
                              r2_score, recall_score)
 from sklearn.model_selection import (KFold, StratifiedKFold, cross_val_score,
                                      train_test_split)
-from sklearn.naive_bayes import BernoulliNB, GaussianNB
+from sklearn.base import TransformerMixin
+from sklearn.naive_bayes import BernoulliNB, CategoricalNB, GaussianNB
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 from sklearn.pipeline import Pipeline
@@ -48,29 +48,32 @@ from ui_helpers import fmt_num, short_label
 # ───────────────────────────── catalogue ─────────────────────────────
 ALGOS = [
     {"key": "knn", "name": "k-NN", "tag": "Instance-based", "tasks": "Classification · Regression",
-     "desc": "Predicts from the k closest training points. No training phase — the model is the data itself.",
+     "desc": "Predicts from the k closest training points. There is no training phase; the model is the data itself.",
      "best": ["Small datasets", "Irregular boundaries", "Few features"]},
     {"key": "nb", "name": "Naive Bayes", "tag": "Probabilistic", "tasks": "Classification",
-     "desc": "Applies Bayes' theorem assuming features are independent given the class: it learns one simple "
-             "distribution per feature and class, then picks the most probable class.",
+     "desc": "Applies Bayes' theorem and assumes features are independent within each class. It learns one simple "
+             "distribution per feature and class, then picks the most probable class. "
+             "Gaussian, Bernoulli and Categorical versions are available.",
      "best": ["Very fast", "Small training sets", "Many features"]},
     {"key": "c45", "name": "C4.5", "tag": "Decision tree", "tasks": "Classification",
-     "desc": "Grows a tree by choosing, at each node, the attribute with the highest gain ratio "
-             "(information gain ÷ split information). Built with the chefboost library.",
+     "desc": "Builds a tree by splitting each node on the attribute with the highest gain ratio "
+             "(information gain ÷ split information). Uses the chefboost library.",
      "best": ["Interpretability", "Mixed feature types", "Rule extraction"]},
     {"key": "cart", "name": "CART", "tag": "Decision tree", "tasks": "Classification · Regression",
      "desc": "Builds binary trees using Gini impurity (or entropy) and prunes with cost-complexity.",
      "best": ["Interpretability", "Non-linear patterns", "Feature importance"]},
-    {"key": "reg", "name": "Regression", "tag": "Linear model", "tasks": "Regression · Classification (logistic)",
-     "desc": "Fits a linear relationship between the features and the target (logistic regression for classes), "
-             "with optional regularisation.",
+    {"key": "reg", "name": "Linear regression", "tag": "Linear model", "tasks": "Regression",
+     "desc": "Fits a straight-line relationship between the features and a numeric target. "
+             "Use a single feature (simple) or all of them (multiple).",
      "best": ["Baselines", "Explainable coefficients", "Large datasets"]},
     {"key": "mlp", "name": "MLP", "tag": "Neural network", "tasks": "Classification · Regression",
-     "desc": "A feed-forward neural network trained by back-propagation, able to learn complex non-linear patterns.",
+     "desc": "A feed-forward neural network trained with back-propagation. It can learn complex, non-linear patterns.",
      "best": ["Complex patterns", "Many samples", "Scaled features"]},
 ]
 ALGO_BY_KEY = {a["key"]: a for a in ALGOS}
 CLASSIFICATION_ONLY = {"nb", "c45"}
+REGRESSION_ONLY = {"reg"}
+C45_MAX_ROWS = 2000      # C4.5 (pure Python) is trained on a sample above this size
 
 KNN_METRICS = {"Euclidean": ("minkowski", 2), "Manhattan": ("minkowski", 1), "Chebyshev": ("chebyshev", None),
                "Cosine": ("cosine", None), "Minkowski": ("minkowski", None)}
@@ -78,10 +81,7 @@ CART_CRIT = {"Gini": "gini", "Entropy": "entropy", "Log loss": "log_loss",
              "Squared error": "squared_error", "Absolute error": "absolute_error"}
 MLP_ACT = {"ReLU": "relu", "Tanh": "tanh", "Logistic": "logistic", "Identity": "identity"}
 MLP_SOLVER = {"Adam": "adam", "SGD": "sgd", "L-BFGS": "lbfgs"}
-REG_KINDS_REGRESSION = ["Linear (OLS)", "Ridge (L2)", "Lasso (L1)", "Elastic Net"]
-REG_KINDS_CLASSIFICATION = ["Logistic"]
-ALPHA_GRID = [0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0]
-C_GRID = [0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0]
+REG_KINDS = ["Multiple linear regression", "Simple linear regression"]
 VAR_SMOOTHING_GRID = [1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]
 NB_ALPHA_GRID = [0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0]
 LR_GRID = [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1]
@@ -136,6 +136,67 @@ def _subsample(X, y, n, seed):
 # ───────────────────────────── C4.5 (chefboost) ─────────────────────────────
 _C45_LOCK = threading.Lock()
 _C45_WORK = Path(tempfile.gettempdir()) / "fd_studio_c45"
+
+
+class _ToCategories(BaseEstimator, TransformerMixin):
+    """Turns every column into whole-number categories: columns with a few distinct values keep them,
+    columns with many are cut into equal-sized groups."""
+
+    def __init__(self, max_levels=10, bins=5):
+        self.max_levels = max_levels
+        self.bins = bins
+
+    def fit(self, X, y=None):
+        X = np.nan_to_num(np.asarray(X, dtype=float))
+        self.cuts_ = []
+        for j in range(X.shape[1]):
+            u = np.unique(X[:, j])
+            if len(u) > self.max_levels:
+                edges = np.unique(np.quantile(X[:, j], np.linspace(0, 1, self.bins + 1)[1:-1]))
+                self.cuts_.append(("bins", edges))
+            else:
+                self.cuts_.append(("values", u))
+        return self
+
+    def transform(self, X):
+        X = np.nan_to_num(np.asarray(X, dtype=float))
+        out = np.zeros(X.shape, dtype=int)
+        for j, (kind, v) in enumerate(self.cuts_):
+            out[:, j] = np.digitize(X[:, j], v) if kind == "bins" else np.abs(X[:, [j]] - v[None, :]).argmin(axis=1)
+        return out
+
+
+class BinnedCategoricalNB(CategoricalNB):
+    """Categorical Naive Bayes that accepts any numeric table: it first turns each column into categories."""
+
+    def __init__(self, alpha=1.0):
+        super().__init__(alpha=alpha)
+
+    def fit(self, X, y, sample_weight=None):
+        self.enc_ = _ToCategories().fit(X)
+        return super().fit(self.enc_.transform(X), y, sample_weight=sample_weight)
+
+    def predict_log_proba(self, X):
+        return super().predict_log_proba(self.enc_.transform(X))
+
+    def predict_proba(self, X):
+        return np.exp(self.predict_log_proba(X))
+
+    def predict(self, X):
+        return self.classes_[np.argmax(self.predict_log_proba(X), axis=1)]
+
+
+class ScaledMLPRegressor(MLPRegressor):
+    """MLPRegressor that standardises the target internally: networks train poorly when the target is in the hundreds."""
+
+    def fit(self, X, y):
+        y = np.asarray(y, dtype=float)
+        self.y_mean_ = float(y.mean())
+        self.y_std_ = float(y.std()) or 1.0
+        return super().fit(X, (y - self.y_mean_) / self.y_std_)
+
+    def predict(self, X):
+        return super().predict(X) * self.y_std_ + self.y_mean_
 
 
 class C45Classifier(ClassifierMixin, BaseEstimator):
@@ -279,7 +340,7 @@ def make_model(key, p, task, seed):
     clf = task == "Classification"
     if key == "knn":
         metric, mp = KNN_METRICS[p["metric"]]
-        kw = dict(n_neighbors=int(p["k"]), weights="distance" if p["weights"] == "Distance-based" else "uniform",
+        kw = dict(n_neighbors=int(p["k"]), weights="uniform",
                   metric=metric)
         if metric == "minkowski":
             kw["p"] = int(p.get("p", 2)) if p["metric"] == "Minkowski" else mp
@@ -287,29 +348,21 @@ def make_model(key, p, task, seed):
             kw["algorithm"] = "brute"
         return KNeighborsClassifier(**kw) if clf else KNeighborsRegressor(**kw)
     if key == "nb":
+        if p["variant"] == "Categorical":
+            return BinnedCategoricalNB(alpha=float(p["alpha"]))
         if p["variant"] == "Bernoulli":
             return BernoulliNB(alpha=float(p["alpha"]), binarize=float(p["binarize"]))
         return GaussianNB(var_smoothing=float(p["var_smoothing"]))
     if key == "c45":
         return C45Classifier(max_depth=int(p["max_depth"]))
     if key == "cart":
-        kw = dict(criterion=CART_CRIT[p["criterion"]], splitter=p["splitter"].lower(),
+        kw = dict(criterion=CART_CRIT[p["criterion"]], splitter="best",
                   max_depth=None if p["unlimited"] else int(p["max_depth"]),
                   min_samples_split=int(p["min_split"]), min_samples_leaf=int(p["min_leaf"]),
                   ccp_alpha=float(p["ccp_alpha"]), random_state=seed)
         return DecisionTreeClassifier(**kw) if clf else DecisionTreeRegressor(**kw)
     if key == "reg":
-        kind, fi = p["kind"], bool(p["intercept"])
-        if kind == "Logistic":
-            return LogisticRegression(C=float(p["C"]), max_iter=int(p["max_iter"]), fit_intercept=fi)
-        if kind == "Ridge (L2)":
-            return Ridge(alpha=float(p["alpha"]), fit_intercept=fi)
-        if kind == "Lasso (L1)":
-            return Lasso(alpha=float(p["alpha"]), max_iter=int(p["max_iter"]), fit_intercept=fi)
-        if kind == "Elastic Net":
-            return ElasticNet(alpha=float(p["alpha"]), l1_ratio=float(p["l1_ratio"]), max_iter=int(p["max_iter"]),
-                              fit_intercept=fi)
-        return LinearRegression(fit_intercept=fi)
+        return LinearRegression()
     if key == "mlp":
         solver = MLP_SOLVER[p["solver"]]
         kw = dict(hidden_layer_sizes=tuple(int(h) for h in p["hidden"]), activation=MLP_ACT[p["activation"]],
@@ -318,14 +371,15 @@ def make_model(key, p, task, seed):
                   batch_size="auto" if p["batch"] == "auto" else int(p["batch"]))
         if solver != "lbfgs":
             kw["early_stopping"] = bool(p["early"])
-        return MLPClassifier(**kw) if clf else MLPRegressor(**kw)
+        return MLPClassifier(**kw) if clf else ScaledMLPRegressor(**kw)
     raise ValueError(key)
 
 
 def make_pipeline(key, p, task, prep, seed):
     encode = key != "c45"                    # C4.5 branches on the categories themselves
     scale = key not in ("c45", "cart")       # trees don't care about units → readable thresholds
-    pre = build_preprocessor(prep.recipe, prep.features, prep.kinds, encode=encode, scale=scale)
+    features = [p["feature"]] if (key == "reg" and p.get("kind") == "Simple linear regression") else prep.features
+    pre = build_preprocessor(prep.recipe, features, prep.kinds, encode=encode, scale=scale)
     if key == "c45":
         pre.set_output(transform="pandas")
     return Pipeline([("prep", pre), ("model", make_model(key, p, task, seed))])
@@ -360,13 +414,19 @@ def confusion(y_true, y_pred, labels):
 # ───────────────────────────── training ─────────────────────────────
 def train_model(key, params, task, prep, settings):
     """Split → fit pipeline on train → evaluate on test (+ optional CV) → result dict with a full log."""
+    if key == "reg" and task != "Regression":
+        raise ValueError("Linear regression needs a numeric target.")
     seed = int(settings["seed"])
     X, y = prepare_xy(prep, task)
     X_tr, X_te, y_tr, y_te, notes = split_data(X, y, task, settings["test_size"], seed, settings["stratify"])
-    if key == "c45" and settings.get("c45_sample") and len(X_tr) > settings["c45_sample"]:
+    if key == "c45" and len(X_tr) > C45_MAX_ROWS:
         n0 = len(X_tr)
-        X_tr, y_tr = _subsample(X_tr, y_tr, int(settings["c45_sample"]), seed)
-        notes.append(f"C4.5 trained on a random sample of {len(X_tr):,} of the {n0:,} training rows (speed).")
+        X_tr, y_tr = _subsample(X_tr, y_tr, C45_MAX_ROWS, seed)
+        notes.append(f"C4.5 was trained on a random sample of {len(X_tr):,} of the {n0:,} training rows to keep it fast.")
+
+    if key == "knn" and int(params["k"]) > len(X_tr):
+        params = dict(params, k=len(X_tr))
+        notes.append(f"k was reduced to {len(X_tr)}, the number of training rows.")
 
     pipe = make_pipeline(key, params, task, prep, seed)
     with warnings.catch_warnings(record=True) as caught:
@@ -384,17 +444,6 @@ def train_model(key, params, task, prep, settings):
         y_pred, y_pred_tr = np.asarray(y_pred).astype(str), np.asarray(y_pred_tr).astype(str)
 
     cv = None
-    folds = int(settings.get("cv") or 0)
-    if folds > 1:
-        if key == "c45" and len(X_tr) > 600:
-            notes.append("Cross-validation skipped for C4.5 on more than 600 rows (chefboost is slow).")
-        else:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                scores = cross_val_score(clone(pipe), X_tr, y_tr, cv=cv_splitter(task, y_tr, folds, seed),
-                                         scoring=SCORERS[settings["score"]])
-            cv = {"mean": float(scores.mean()), "std": float(scores.std()), "scores": scores.tolist(),
-                  "folds": folds, "metric": settings["score"]}
 
     labels = sorted(set(y_tr) | set(y_te)) if task == "Classification" else None
     r = {
@@ -417,21 +466,19 @@ def _feature_names(pipe):
 
 
 def _params_line(model):
-    keep = {"KNeighborsClassifier": ["n_neighbors", "metric", "p", "weights"],
-            "KNeighborsRegressor": ["n_neighbors", "metric", "p", "weights"],
+    keep = {"KNeighborsClassifier": ["n_neighbors", "metric", "p"],
+            "KNeighborsRegressor": ["n_neighbors", "metric", "p"],
             "GaussianNB": ["var_smoothing"], "BernoulliNB": ["alpha", "binarize"],
             "C45Classifier": ["max_depth"],
-            "DecisionTreeClassifier": ["criterion", "splitter", "max_depth", "min_samples_split", "min_samples_leaf", "ccp_alpha"],
-            "DecisionTreeRegressor": ["criterion", "splitter", "max_depth", "min_samples_split", "min_samples_leaf", "ccp_alpha"],
-            "LinearRegression": ["fit_intercept"], "Ridge": ["alpha", "fit_intercept"],
-            "Lasso": ["alpha", "fit_intercept", "max_iter"], "ElasticNet": ["alpha", "l1_ratio", "max_iter"],
-            "LogisticRegression": ["C", "fit_intercept", "max_iter"],
+            "DecisionTreeClassifier": ["criterion", "max_depth", "min_samples_split", "min_samples_leaf", "ccp_alpha"],
+            "DecisionTreeRegressor": ["criterion", "max_depth", "min_samples_split", "min_samples_leaf", "ccp_alpha"],
+            "LinearRegression": ["fit_intercept"], "BinnedCategoricalNB": ["alpha"],
             "MLPClassifier": ["hidden_layer_sizes", "activation", "solver", "learning_rate_init", "max_iter", "alpha", "batch_size", "early_stopping"],
             "MLPRegressor": ["hidden_layer_sizes", "activation", "solver", "learning_rate_init", "max_iter", "alpha", "batch_size", "early_stopping"]}
     name = type(model).__name__
     ps = model.get_params()
-    shown = ", ".join(f"{k}={ps[k]!r}" for k in keep.get(name, []) if k in ps)
-    return f"{name}({shown})"
+    shown = ", ".join(f"{k}={ps[k]!r}" for k in keep.get("MLPRegressor" if name == "ScaledMLPRegressor" else name, []) if k in ps)
+    return f"{name.replace('Binned', '').replace('Scaled', '')}({shown})"
 
 
 def build_log(r, prep):
@@ -442,22 +489,21 @@ def build_log(r, prep):
          f"- {r['n_total']:,} rows × {len(prep.features)} feature(s) → target `{prep.target}`",
          f"- task: {task}" + (f" with {len(r['labels'])} classes" if task == "Classification" else ""),
          "## 2 · Train / test split",
-         f"- training rows: {n_tr:,}   test rows: {n_te:,}   (test = {r['settings']['test_size']:.0%}, "
-         f"seed = {r['settings']['seed']}, stratified = {'yes' if r['settings']['stratify'] and task == 'Classification' else 'no'})"]
+         f"- training data: {n_tr:,} rows   test data: {n_te:,} rows   ({r['settings']['test_size']:.0%} kept for testing)"]
     L += [f"warn: {n}" for n in r["notes"]]
     L += [f"## 3 · Pre-processing learned on the {n_tr:,} training rows only"]
     desc = describe_preprocessor(pipe.named_steps["prep"])
-    L += desc or ["  (nothing to learn — no missing value, encoding or scaling for these columns)"]
+    L += desc or ["  (nothing to learn: no missing values, encoding or scaling for these columns)"]
     if r["key"] == "c45":
         L.append("note: C4.5 keeps text categories as they are and numbers in their original units.")
     elif r["key"] == "cart":
-        L.append("note: scaling skipped — trees split on thresholds, so units don't matter and rules stay readable.")
+        L.append("note: scaling skipped. Trees split on thresholds, so units don't matter and rules stay readable.")
     L.append(f"- the model receives {len(names) if names else '?'} input(s)")
     L += ["## 4 · Model", f"- {_params_line(model)}"]
     L += [f"- {ln}" for ln in model_summary(r, names)]
-    L += ["## 5 · Training", f"- fitted in {r['fit_time']:.3f} s · predicted {n_te:,} test rows in {r['pred_time']:.3f} s"]
+    L += ["## 5 · Training", f"- trained on {n_tr:,} rows, then tested on {n_te:,} rows it had not seen"]
     if r["conv_warn"]:
-        L.append("warn: the optimiser hit the iteration limit before converging — raise the max iterations/epochs.")
+        L.append("warn: the optimiser reached the iteration limit before converging. Raise the maximum iterations or epochs.")
     L.append("## 6 · Evaluation")
     m, mt = r["metrics"], r["metrics_train"]
     L.append("- test : " + "   ".join(f"{k} {fmt_num(v)}" for k, v in m.items()))
@@ -465,9 +511,9 @@ def build_log(r, prep):
     main = MAIN_METRIC[task]
     gap = mt[main] - m[main]
     if gap > 0.10:
-        L.append(f"warn: train {main} is {gap:.2f} higher than test → the model is probably overfitting.")
+        L.append(f"warn: train {main} is {gap:.2f} higher than test, so the model is probably overfitting.")
     else:
-        L.append(f"ok: train/test gap on {main} = {gap:+.3f} → no strong sign of overfitting.")
+        L.append(f"ok: train/test gap on {main} = {gap:+.3f}, so there is no strong sign of overfitting.")
     if r["cv"]:
         L.append(f"- {r['cv']['folds']}-fold cross-validation on the training rows: {r['cv']['metric']} = "
                  f"{r['cv']['mean']:.3f} ± {r['cv']['std']:.3f}")
@@ -480,9 +526,7 @@ def model_summary(r, names):
     n_tr = len(r["X_tr"])
     out = []
     if key == "knn":
-        vote = ("distance-weighted vote (closer neighbours count more)" if model.weights == "distance" else "majority vote") \
-            if task == "Classification" else \
-            ("distance-weighted average of their targets" if model.weights == "distance" else "average of their targets")
+        vote = "majority vote" if task == "Classification" else "average of their targets"
         out += [f"no real training: the {n_tr:,} training points ({len(names)} numbers each) are simply stored",
                 f"to predict a point: compute its {r['params']['metric'].lower()} distance to all {n_tr:,} stored points",
                 f"keep the k = {model.n_neighbors} closest, then take the {vote}"]
@@ -496,6 +540,10 @@ def model_summary(r, names):
             out += [f"for each class and each of the {model.theta_.shape[1]} inputs it stores a mean μ and a variance σ² "
                     f"→ {model.theta_.size * 2:,} numbers in total",
                     "prediction: P(class | x) ∝ P(class) × Π N(xᵢ; μ, σ²) → the class with the highest posterior wins"]
+        elif isinstance(model, BinnedCategoricalNB):
+            out += ["every input is turned into categories (a few distinct values stay as they are, many values are cut into 5 groups)",
+                    f"it stores P(category | class) for every input, with Laplace smoothing alpha = {model.alpha}",
+                    "prediction: P(class | x) ∝ P(class) × Π P(xᵢ | class) → highest posterior wins"]
         else:
             out += [f"inputs are binarised (value > {model.binarize} → 1), then it stores P(xᵢ = 1 | class) per input",
                     f"Laplace smoothing alpha = {model.alpha} avoids zero probabilities",
@@ -519,26 +567,13 @@ def model_summary(r, names):
         imp = pd.Series(model.feature_importances_, index=names or None).sort_values(ascending=False)
         out.append("most important: " + ", ".join(f"{short_label(k, 20)} ({v:.2f})" for k, v in imp.head(3).items() if v > 0))
     elif key == "reg":
-        coef = np.atleast_2d(model.coef_)
-        icpt = np.atleast_1d(model.intercept_) if np.ndim(model.intercept_) else np.array([model.intercept_])
-        if isinstance(model, LogisticRegression):
-            if coef.shape[0] == 1:
-                out.append(f"P({model.classes_[1]}) = σ(b + Σ wᵢ·xᵢ),  σ(z) = 1 / (1 + e^(−z))")
-            else:
-                out.append(f"one linear score per class ({coef.shape[0]}), turned into probabilities with softmax")
-            terms = coef[0]
-        else:
-            terms = coef[0]
-            order = np.argsort(-np.abs(terms))[:6]
-            eq = " ".join(f"{'+' if terms[j] >= 0 else '−'} {fmt_num(abs(terms[j]))}·{short_label(names[j], 16)}" for j in order)
-            more = f" … (+{len(terms) - 6} more)" if len(terms) > 6 else ""
-            out.append(f"ŷ = {fmt_num(icpt[0])} {eq}{more}")
-        n_zero = int((np.abs(coef) < 1e-12).sum())
-        if n_zero:
-            out.append(f"{n_zero} coefficient(s) are exactly 0 — the L1 penalty removed those inputs")
-        out.append("coefficients were found by minimising the "
-                   + ("log-loss" if isinstance(model, LogisticRegression) else "sum of squared errors")
-                   + (" + penalty" if not isinstance(model, LinearRegression) else ""))
+        terms = np.atleast_1d(model.coef_).ravel()
+        icpt = float(np.atleast_1d(model.intercept_)[0])
+        order = np.argsort(-np.abs(terms))[:6]
+        eq = " ".join(f"{'+' if terms[j] >= 0 else '−'} {fmt_num(abs(terms[j]))}·{short_label(names[j], 16)}" for j in order)
+        more = f" … (+{len(terms) - 6} more)" if len(terms) > 6 else ""
+        out.append(f"ŷ = {fmt_num(icpt)} {eq}{more}")
+        out.append("the coefficients minimise the sum of squared errors on the training data")
     elif key == "mlp":
         sizes = [model.coefs_[0].shape[0]] + list(model.hidden_layer_sizes) + [model.coefs_[-1].shape[1]]
         n_w = sum(w.size + b.size for w, b in zip(model.coefs_, model.intercepts_))
@@ -562,7 +597,7 @@ def explain(r, i):
     true_v = r["y_te"].iloc[i]
     pred_v = r["y_pred"][i]
     names = _feature_names(r["pipe"]) or []
-    head = [f"## Test row #{i} (original row id {r['X_te'].index[i]})",
+    head = [f"## Example #{i} from the test data (row {r['X_te'].index[i]} of the prepared data)",
             f"- true value: {true_v if task == 'Classification' else fmt_num(true_v)}"
             f"   predicted: {pred_v if task == 'Classification' else fmt_num(pred_v)}"
             + ("   ✓ correct" if task == "Classification" and str(true_v) == str(pred_v) else
@@ -579,15 +614,9 @@ def _explain_knn(r, i, model, names):
     dist, idx = model.kneighbors(xq)
     dist, idx = dist[0], idx[0]
     targets = r["y_tr"].iloc[idx]
-    if model.weights == "distance":
-        with np.errstate(divide="ignore"):
-            w = 1.0 / dist
-        if np.isinf(w).any():
-            w = np.isinf(w).astype(float)
-    else:
-        w = np.ones_like(dist)
+    w = np.ones_like(dist)      # every neighbour counts the same
     tbl = pd.DataFrame({"Rank": np.arange(1, len(idx) + 1), "Training row id": r["X_tr"].index[idx],
-                        "Distance": dist.round(4), "Target": targets.values, "Weight": np.round(w, 4)})
+                        "Distance": dist.round(4), "Target": targets.values})
     lines = [f"## The {len(idx)} nearest training rows ({r['params']['metric'].lower()} distance)"]
     if r["task"] == "Classification":
         votes = pd.Series(w, index=targets.values).groupby(level=0).sum().sort_values(ascending=False)
@@ -595,7 +624,7 @@ def _explain_knn(r, i, model, names):
         lines.append(f"ok: the class with the most votes wins → {votes.index[0]}")
     else:
         pred = float(np.sum(w * targets.values.astype(float)) / np.sum(w))
-        lines.append(f"- {'weighted ' if model.weights == 'distance' else ''}average of the {len(idx)} targets = {fmt_num(pred)}")
+        lines.append(f"- average of the {len(idx)} targets = {fmt_num(pred)}")
     Xt_tr = np.asarray(r["pipe"].named_steps["prep"].transform(r["X_tr"]), dtype=float)
     return {"lines": lines, "table": tbl, "table2": None,
             "extra": {"Xt_tr": Xt_tr, "xq": xq[0], "neighbours": idx, "y_tr": r["y_tr"].values}}
@@ -609,6 +638,11 @@ def _explain_nb(r, i, model, names):
         ll = -0.5 * np.log(2 * np.pi * var) - (xq - mu) ** 2 / (2 * var)
         log_prior = np.log(model.class_prior_)
         what = "log N(xᵢ; μ, σ²)"
+    elif isinstance(model, BinnedCategoricalNB):
+        xc = model.enc_.transform(xq.reshape(1, -1))[0]
+        ll = np.array([[model.feature_log_prob_[j][k, xc[j]] for j in range(len(xc))] for k in range(len(classes))])
+        log_prior = model.class_log_prior_
+        what = "log P(xᵢ | class)"
     else:
         xb = (xq > model.binarize).astype(float)
         flp = model.feature_log_prob_
@@ -671,36 +705,17 @@ def _explain_cart(r, i, model, names):
 
 def _explain_reg(r, i, model, names):
     xq = np.asarray(_row(r, i), dtype=float)[0]
-    coef = np.atleast_2d(model.coef_)
-    icpt = np.atleast_1d(model.intercept_)
-    lines = []
-    if isinstance(model, LogisticRegression):
-        scores = coef @ xq + icpt
-        proba = model.predict_proba(xq.reshape(1, -1))[0]
-        if coef.shape[0] == 1:
-            k = 0
-            lines += ["## Logistic regression for this row",
-                      f"- z = b + Σ wᵢ·xᵢ = {fmt_num(icpt[0])} + {fmt_num(scores[0] - icpt[0])} = {fmt_num(scores[0])}",
-                      f"- P({model.classes_[1]}) = σ(z) = {proba[1]:.4f}   P({model.classes_[0]}) = {proba[0]:.4f}",
-                      f"ok: threshold 0.5 → {model.classes_[int(proba[1] >= .5)]}"]
-        else:
-            k = int(np.argmax(scores))
-            lines += ["## One linear score per class, then softmax"]
-            lines += [f"- {c}: score {fmt_num(s)} → P = {p:.4f}" for c, s, p in zip(model.classes_, scores, proba)]
-            lines.append(f"ok: highest probability → {model.classes_[k]}")
-        contrib = coef[k] * xq
-    else:
-        contrib = coef[0] * xq
-        total = icpt[0] + contrib.sum()
-        lines += ["## ŷ = intercept + Σ (coefficient × input)",
-                  f"- intercept {fmt_num(icpt[0])} + contributions {fmt_num(contrib.sum())} = {fmt_num(total)}"]
+    coef = np.atleast_1d(model.coef_).ravel()
+    icpt = float(np.atleast_1d(model.intercept_)[0])
+    contrib = coef * xq
+    total = icpt + contrib.sum()
+    lines = ["## ŷ = intercept + Σ (coefficient × input)",
+             f"- intercept {fmt_num(icpt)} + contributions {fmt_num(contrib.sum())} = {fmt_num(total)}"]
     order = np.argsort(-np.abs(contrib))[:12]
     tbl = pd.DataFrame({"Input": [names[j] for j in order], "Value": xq[order].round(4),
-                        "Coefficient": coef[k if isinstance(model, LogisticRegression) else 0][order].round(4),
-                        "Contribution": contrib[order].round(4)})
+                        "Coefficient": coef[order].round(4), "Contribution": contrib[order].round(4)})
     lines.append("note: table = the inputs that pushed this prediction the most (largest |contribution|)")
     return {"lines": lines, "table": tbl, "table2": None, "extra": {}}
-
 
 def _explain_mlp(r, i, model, names):
     a = np.asarray(_row(r, i), dtype=float)
@@ -721,7 +736,9 @@ def _explain_mlp(r, i, model, names):
             .sort_values("Probability", ascending=False)
         lines.append(f"ok: highest probability → {tbl.iloc[0]['Class']} ({tbl.iloc[0]['Probability']:.3f})")
     else:
-        lines.append(f"ok: output = {fmt_num(z[0, 0])}")
+        out = z[0, 0] * getattr(model, "y_std_", 1.0) + getattr(model, "y_mean_", 0.0)
+        lines.append("note: the target is standardised during training, so the output is converted back to its own units")
+        lines.append(f"ok: output = {fmt_num(out)}")
     return {"lines": lines, "table": tbl, "table2": None, "extra": {}}
 
 
@@ -795,7 +812,7 @@ def tune(key, params, task, prep, settings, progress=None):
         b = _best(series)
         charts.append({"title": f"Cross-validated {score_name} vs number of neighbours, one line per distance",
                        "xlabel": "k (number of neighbours)", "xlog": False, "series": series, "score": score_name,
-                       "note": note + f" {folds}-fold CV, weighting = {params['weights'].lower()}.",
+                       "note": note + f" {folds}-fold CV.",
                        "best": {"label": f"k = {b[1]} with {b[0]} distance", "score": b[2],
                                 "set": {"knn_k": int(b[1]), "knn_metric": b[0]}}})
 
@@ -813,6 +830,12 @@ def tune(key, params, task, prep, settings, progress=None):
         s2 = [{"name": "Bernoulli NB", "x": NB_ALPHA_GRID, "y": te2.tolist(), "std": sd2.tolist()}]
         b2 = _best(s2)
         if progress:
+            progress(.8)
+        pipe = make_pipeline("nb", dict(params, variant="Categorical"), task, prep, seed)
+        _, te3, sd3 = _curve(pipe, X, y, "model__alpha", NB_ALPHA_GRID, cv, scoring)
+        s3 = [{"name": "Categorical NB", "x": NB_ALPHA_GRID, "y": te3.tolist(), "std": sd3.tolist()}]
+        b3 = _best(s3)
+        if progress:
             progress(1.0)
         charts.append({"title": f"Gaussian NB — {score_name} vs variance smoothing", "xlabel": "var_smoothing (log scale)",
                        "xlog": True, "series": s1, "score": score_name, "note": note + f" {folds}-fold CV.",
@@ -823,6 +846,11 @@ def tune(key, params, task, prep, settings, progress=None):
                        "note": f"Inputs binarised at {params['binarize']}.",
                        "best": {"label": f"Bernoulli, alpha = {b2[1]:g}", "score": b2[2],
                                 "set": {"nb_variant": "Bernoulli", "nb_alpha": b2[1]}}})
+        charts.append({"title": f"Categorical NB — {score_name} vs Laplace smoothing", "xlabel": "alpha (log scale)",
+                       "xlog": True, "series": s3, "score": score_name,
+                       "note": "Numbers with many distinct values are cut into 5 groups.",
+                       "best": {"label": f"Categorical, alpha = {b3[1]:g}", "score": b3[2],
+                                "set": {"nb_variant": "Categorical", "nb_alpha": b3[1]}}})
 
     elif key == "c45":
         X, y, note = _tuning_data(prep, task, settings, 400)
@@ -842,7 +870,7 @@ def tune(key, params, task, prep, settings, progress=None):
         series = [{"name": "Validation", "x": depths, "y": va_s, "std": None},
                   {"name": "Training", "x": depths, "y": tr_s, "std": None, "style": "dashed"}]
         b = _best(series)
-        charts.append({"title": "C4.5 — accuracy vs maximum depth (training vs validation)", "xlabel": "max depth",
+        charts.append({"title": "C4.5: accuracy vs maximum depth (training vs validation)", "xlabel": "max depth",
                        "xlog": False, "series": series, "score": "Accuracy",
                        "note": note + " chefboost is slow, so this uses one 70/30 hold-out split instead of CV. "
                                       "A widening gap between the two lines means overfitting.",
@@ -869,43 +897,6 @@ def tune(key, params, task, prep, settings, progress=None):
                                       "when it keeps rising while the solid lines fall, the tree is overfitting.",
                        "best": {"label": f"max depth = {b[1]} with {b[0]}", "score": b[2],
                                 "set": {"cart_depth": int(b[1]), "cart_crit": b[0], "cart_unl": False}}})
-
-    elif key == "reg":
-        X, y, note = _tuning_data(prep, task, settings, 5000)
-        cv = cv_splitter(task, y, folds, seed)
-        if task == "Classification":
-            pipe = make_pipeline("reg", dict(params, kind="Logistic"), task, prep, seed)
-            tr, te, sd = _curve(pipe, X, y, "model__C", C_GRID, cv, scoring)
-            series = [{"name": "Validation (CV)", "x": C_GRID, "y": te.tolist(), "std": sd.tolist()},
-                      {"name": "Training", "x": C_GRID, "y": tr.tolist(), "std": None, "style": "dashed"}]
-            b = _best(series)
-            charts.append({"title": f"Logistic regression — {score_name} vs C (inverse regularisation)",
-                           "xlabel": "C (log scale) — small = strong regularisation", "xlog": True,
-                           "series": series, "score": score_name, "note": note + f" {folds}-fold CV.",
-                           "best": {"label": f"C = {b[1]:g}", "score": b[2], "set": {"reg_C": b[1]}}})
-        else:
-            series = []
-            kinds = ["Ridge (L2)", "Lasso (L1)", "Elastic Net"]
-            for k_i, kind in enumerate(kinds):
-                pipe = make_pipeline("reg", dict(params, kind=kind), task, prep, seed)
-                _, te, sd = _curve(pipe, X, y, "model__alpha", ALPHA_GRID, cv, scoring)
-                series.append({"name": kind, "x": ALPHA_GRID, "y": te.tolist(), "std": sd.tolist()})
-                if progress:
-                    progress((k_i + 1) / (len(kinds) + 1))
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                ols = cross_val_score(make_pipeline("reg", dict(params, kind="Linear (OLS)"), task, prep, seed),
-                                      X, y, cv=cv, scoring=scoring).mean()
-            series.append({"name": "OLS (no penalty)", "x": ALPHA_GRID, "y": [float(ols)] * len(ALPHA_GRID),
-                           "std": None, "reference": True})
-            b = _best(series)
-            label, setv = f"{b[0]} with alpha = {b[1]:g}", {"reg_kind": b[0], "reg_alpha": b[1]}
-            if ols >= b[2]:
-                label, setv, b = "Linear (OLS) — regularisation doesn't help", {"reg_kind": "Linear (OLS)"}, (None, None, float(ols))
-            charts.append({"title": "Regularised regression — cross-validated R² vs alpha", "xlabel": "alpha (log scale)",
-                           "xlog": True, "series": series, "score": "R²",
-                           "note": note + f" {folds}-fold CV. The flat grey line is plain least squares.",
-                           "best": {"label": label, "score": b[2], "set": setv}})
 
     elif key == "mlp":
         X, y, note = _tuning_data(prep, task, settings, 1500)
@@ -939,3 +930,5 @@ def tune(key, params, task, prep, settings, progress=None):
         if progress:
             progress(1.0)
     return charts
+
+__version__ = "9"

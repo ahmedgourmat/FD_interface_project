@@ -1,19 +1,48 @@
 import streamlit as st
 import os
+
+# Force the light theme even when the .streamlit/config.toml file is missing (tables and widgets follow it).
+try:
+    from streamlit import config as _st_config
+    _changed = False
+    for _k, _v in {"theme.base": "light", "theme.primaryColor": "#3182ce", "theme.backgroundColor": "#f8fafc",
+                   "theme.secondaryBackgroundColor": "#eff6ff", "theme.textColor": "#1e293b"}.items():
+        if _st_config.get_option(_k) != _v:
+            _st_config.set_option(_k, _v)
+            _changed = True
+    if _changed:
+        st.rerun()
+except st.errors.StreamlitAPIException:
+    pass
+except Exception as _e:
+    if type(_e).__name__ in ("RerunException", "ScriptControlException"):
+        raise
 import pandas as pd
 from scipy.io import arff
 import io
 import matplotlib.pyplot as plt
-from sklearn.cluster import KMeans, DBSCAN
+from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 import numpy as np
-from sklearn.metrics import pairwise_distances
 from scipy.cluster.hierarchy import linkage, fcluster, dendrogram
-from sklearn.cluster import AgglomerativeClustering
 import seaborn as sns
+
+_st_pyplot = st.pyplot
+
+
+def _pyplot_and_close(fig=None, *args, **kwargs):
+    """st.pyplot that also frees the figure (otherwise every rerun piles up open figures)."""
+    out = _st_pyplot(fig, *args, **kwargs)
+    if fig is not None:
+        plt.close(fig)
+    return out
+
+
+st.pyplot = _pyplot_and_close
 import streamlit.components.v1 as components
 from sklearn.metrics import silhouette_score
-from sklearn.neighbors import BallTree
+from sklearn.neighbors import NearestNeighbors
+from scipy.spatial.distance import pdist, squareform
 
 def embed_html(html_str, height):
     """st.iframe on recent Streamlit, components.html on older versions."""
@@ -23,8 +52,9 @@ def embed_html(html_str, height):
         components.html(html_str, height=height)
 
 
-from ui_helpers import (short_label, show_table, keyed_container, section_header,
+from ui_helpers import (short_label, show_table, keyed_container, section_header, pill_tabs,
                         _ICONS, stat_cards, panel_title, style_ax)
+
 from preprocessing_pipeline import run_preprocessing_pipeline
 from supervised_ui import render_supervised
 
@@ -56,337 +86,156 @@ def top_nav(mode):
 
 
 
-class DENCLUE:
-    """
-    DENCLUE : DENsity-based CLUstEring.
-
-    Principe
-    --------
-    La densité en un point x est estimée par la somme de noyaux gaussiens
-    centrés sur chaque point du jeu de données :
-
-        f(x) = Σᵢ exp( −‖x − xᵢ‖² / (2·h²) )
-
-    Chaque point est attiré vers le maximum local de densité le plus proche
-    via une montée de gradient (hill-climbing). Les attracteurs proches
-    (distance < ξ·h) dont la densité dépasse `min_density` sont fusionnés
-    en un même cluster. Les points dont l'attracteur est sous `min_density`
-    sont marqués comme bruit (label = −1).
-
-    Optimisations
-    -------------
-    - BallTree pour le voisinage : seuls les points dans un rayon 3h sont
-      considérés lors du hill-climbing (noyaux au-delà ≈ 0).
-    - Densités précalculées une seule fois après convergence.
-    - Union-Find vectorisé pour la fusion des attracteurs (remplace la double
-      boucle Python O(n²)).
-
-    Paramètres
-    ----------
-    h            : bandwidth du noyau gaussien.
-    xi           : facteur de fusion — deux attracteurs sont fusionnés si
-                   leur distance est inférieure à xi * h.
-    min_density  : densité minimale à l'attracteur pour ne pas être bruit.
-    max_iter     : nombre maximal de pas de hill-climbing par point.
-    tol          : seuil de convergence (‖Δx‖ < tol → stop).
-    """
-
-    def __init__(self, h: float = 0.5, xi: float = 3.0,
-                 min_density: float = 0.0,
-                 max_iter: int = 300, tol: float = 1e-6):
-        self.h = h
-        self.xi = xi
-        self.min_density = min_density
-        self.max_iter = max_iter
-        self.tol = tol
-
-    # ------------------------------------------------------------------
-    # Noyau gaussien vectorisé (utilisé pour le précalcul des densités)
-    # ------------------------------------------------------------------
-    def _density_batch(self, X: np.ndarray, pts: np.ndarray) -> np.ndarray:
-        """Densité gaussienne pour un batch de points (shape: pts × features)."""
-        h2 = 2.0 * self.h ** 2
-        # diff : (|pts|, |X|, d) — trop lourd pour de grands datasets
-        # On utilise la formule matricielle optimisée
-        sq = (
-            np.sum(pts ** 2, axis=1, keepdims=True)   # (m, 1)
-            + np.sum(X ** 2, axis=1)                   # (n,)
-            - 2.0 * pts @ X.T                          # (m, n)
-        )
-        np.clip(sq, 0, None, out=sq)   # évite les -ε numériques
-        return np.sum(np.exp(-sq / h2), axis=1)
-
-    # ------------------------------------------------------------------
-    # Hill-climbing avec BallTree (voisinage limité au rayon 3h)
-    # ------------------------------------------------------------------
-    def _find_attractor(self, tree: BallTree, X: np.ndarray,
-                        x: np.ndarray) -> np.ndarray:
-        """Hill-climbing vers l'attracteur local — voisinage via BallTree."""
-        radius = 3.0 * self.h
-        h2 = 2.0 * self.h ** 2
-        x = x.copy()
-        for _ in range(self.max_iter):
-            idx = tree.query_radius(x[None, :], r=radius)[0]
-            if len(idx) == 0:
-                break
-            Xn = X[idx]
-            sq = np.sum((Xn - x) ** 2, axis=1)
-            w = np.exp(-sq / h2)
-            denom = w.sum()
-            if denom == 0.0:
-                break
-            x_new = (w[:, None] * Xn).sum(axis=0) / denom
-            if np.linalg.norm(x_new - x) < self.tol:
-                return x_new
-            x = x_new
-        return x
-
-    # ------------------------------------------------------------------
-    # Union-Find (path compression + union by rank)
-    # ------------------------------------------------------------------
-    @staticmethod
-    def _make_uf(n: int):
-        parent = list(range(n))
-        rank   = [0] * n
-        return parent, rank
-
-    @staticmethod
-    def _find(parent, i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]   # path compression
-            i = parent[i]
-        return i
-
-    @staticmethod
-    def _union(parent, rank, a, b):
-        ra, rb = DENCLUE._find(parent, a), DENCLUE._find(parent, b)
-        if ra == rb:
-            return
-        if rank[ra] < rank[rb]:
-            ra, rb = rb, ra
-        parent[rb] = ra
-        if rank[ra] == rank[rb]:
-            rank[ra] += 1
-
-    # ------------------------------------------------------------------
-    # fit_predict
-    # ------------------------------------------------------------------
-    def fit_predict(self, X: np.ndarray) -> np.ndarray:
-        """Fit DENCLUE et retourne les labels (−1 = bruit)."""
-        X = np.asarray(X, dtype=float)
-        n = len(X)
-        merge_dist = self.xi * self.h
-
-        # 1. Construire le BallTree une seule fois
-        tree = BallTree(X)
-
-        # 2. Hill-climbing pour chaque point
-        attractors = np.array(
-            [self._find_attractor(tree, X, X[i]) for i in range(n)]
-        )
-
-        # 3. Densités aux attracteurs — un seul appel vectorisé
-        densities = self._density_batch(X, attractors)   # shape (n,)
-
-        # 4. Masque des points non-bruit
-        valid = densities >= self.min_density            # shape (n,)
-
-        # 5. Fusion des attracteurs via Union-Find
-        parent, rank = self._make_uf(n)
-        # BallTree sur les attracteurs valides pour la fusion
-        valid_idx = np.where(valid)[0]
-        if len(valid_idx) >= 2:
-            attr_tree = BallTree(attractors[valid_idx])
-            pairs = attr_tree.query_radius(attractors[valid_idx], r=merge_dist)
-            for local_i, neighbours_local in enumerate(pairs):
-                gi = valid_idx[local_i]
-                for local_j in neighbours_local:
-                    gj = valid_idx[local_j]
-                    self._union(parent, rank, gi, gj)
-
-        # 6. Attribution des labels
-        labels = np.full(n, -1, dtype=int)
-        root_to_cluster: dict = {}
-        cluster_id = 0
-        for i in valid_idx:
-            root = self._find(parent, i)
-            if root not in root_to_cluster:
-                root_to_cluster[root] = cluster_id
-                cluster_id += 1
-            labels[i] = root_to_cluster[root]
-
-        return labels
+# ---------------------------------------------------------------------------------------
+# Clustering helpers
+# ---------------------------------------------------------------------------------------
+HIER_MAX_ROWS = 3000        # AGNES / DIANA need a full distance matrix: above this, they run on a sample
 
 
-# 
-# DENCLUE — Recherche automatique des meilleurs paramètres
-# Version optimisée : parallélisation via joblib
-# 
-from joblib import Parallel, delayed
-
-def _denclue_single_run(X: np.ndarray, n: int, h: float, xi: float, md: float) -> dict:
-    """Évalue une seule configuration DENCLUE (appelé en parallèle)."""
-    try:
-        model = DENCLUE(h=h, xi=xi, min_density=md)
-        labels = model.fit_predict(X)
-        n_clusters = len(set(labels)) - (1 if -1 in labels else 0)
-        noise_ratio = float((labels == -1).sum()) / n
-
-        if n_clusters < 2 or noise_ratio > 0.5:
-            return {"h": h, "xi": xi, "min_density": md,
-                    "n_clusters": n_clusters,
-                    "noise_ratio": round(noise_ratio, 3),
-                    "silhouette": None, "valid": False}
-
-        mask = labels != -1
-        score = silhouette_score(X[mask], labels[mask]) if mask.sum() > 1 else -1.0
-        return {"h": h, "xi": xi, "min_density": md,
-                "n_clusters": n_clusters,
-                "noise_ratio": round(noise_ratio, 3),
-                "silhouette": round(float(score), 4),
-                "valid": True}
-    except Exception:
-        return {"h": h, "xi": xi, "min_density": md,
-                "n_clusters": 0, "noise_ratio": 1.0,
-                "silhouette": None, "valid": False}
+@st.cache_data(show_spinner=False)
+def run_kmeans(X, k):
+    km = KMeans(n_clusters=int(k), random_state=42, n_init=5).fit(X)
+    return km.labels_, float(km.inertia_)
 
 
-def find_best_denclue_params(
-    X: np.ndarray,
-    h_values: list | None = None,
-    xi_values: list | None = None,
-    min_density_values: list | None = None,
-) -> dict:
-    X = np.asarray(X, dtype=float)
-    n = len(X)
-
-    if h_values is None:
-        sigma = np.mean(np.std(X, axis=0))
-        h_values = np.round(np.linspace(max(0.05, sigma * 0.1), sigma * 2.0, 8), 3).tolist()
-    if xi_values is None:
-        xi_values = [1.0, 2.0, 3.0, 5.0, 7.0]
-    if min_density_values is None:
-        min_density_values = [0.0, 0.5, 1.0, 2.0]
-
-    configs = [(h, xi, md)
-               for h in h_values
-               for xi in xi_values
-               for md in min_density_values]
-
-    results = Parallel(n_jobs=-1, prefer="threads")(
-        delayed(_denclue_single_run)(X, n, h, xi, md)
-        for h, xi, md in configs
-    )
-
-    best = {"score": -2.0}
-    for r in results:
-        if r["valid"] and r["silhouette"] is not None and r["silhouette"] > best["score"]:
-            best = {
-                "score": r["silhouette"],
-                "h": r["h"], "xi": r["xi"], "min_density": r["min_density"],
-                "n_clusters": r["n_clusters"],
-                "noise_ratio": r["noise_ratio"],
-            }
-
-    df_results = pd.DataFrame(results)
-    valid_df = df_results[df_results["valid"]].sort_values("silhouette", ascending=False)
-
-    return {
-        "best_h":           best.get("h", h_values[0]),
-        "best_xi":          best.get("xi", xi_values[0]),
-        "best_min_density": best.get("min_density", 0.0),
-        "best_score":       best.get("score", -1.0),
-        "best_n_clusters":  best.get("n_clusters", 0),
-        "best_noise_ratio": best.get("noise_ratio", 1.0),
-        "all_results":      valid_df.reset_index(drop=True),
-    }
+@st.cache_data(show_spinner="Computing the elbow curve…")
+def elbow_inertia(X, max_k):
+    return [run_kmeans(X, k)[1] for k in range(1, int(max_k) + 1)]
 
 
-# 
-# DBSCAN — Recherche automatique des meilleurs paramètres
-# 
-def find_best_dbscan_params(
-    X: np.ndarray,
-    eps_values: list | None = None,
-    min_samples_values: list | None = None,
-) -> dict:
-    X = np.asarray(X, dtype=float)
-    n = len(X)
-
-    if eps_values is None:
-        from sklearn.neighbors import NearestNeighbors
-        k = 5
-        nbrs = NearestNeighbors(n_neighbors=k).fit(X)
-        distances, _ = nbrs.kneighbors(X)
-        kth_distances = np.sort(distances[:, -1])
-        p10 = np.percentile(kth_distances, 10)
-        p90 = np.percentile(kth_distances, 90)
-        eps_values = np.round(np.linspace(max(0.05, p10), p90, 10), 3).tolist()
-
-    if min_samples_values is None:
-        min_samples_values = [2, 3, 5, 7, 10, 15]
-
-    results = []
-    best = {"score": -2.0}
-
-    for eps in eps_values:
-        for ms in min_samples_values:
-            try:
-                model = DBSCAN(eps=eps, min_samples=ms)
-                labels = model.fit_predict(X)
-                n_clusters = len(set(labels)) - (1 if -1 in labels else 0)
-                noise_ratio = float((labels == -1).sum()) / n
-
-                if n_clusters < 2 or noise_ratio > 0.5:
-                    results.append({
-                        "eps": eps, "min_samples": ms,
-                        "n_clusters": n_clusters,
-                        "noise_ratio": round(noise_ratio, 3),
-                        "silhouette": None,
-                        "valid": False,
-                    })
-                    continue
-
-                mask = labels != -1
-                score = silhouette_score(X[mask], labels[mask]) if mask.sum() > 1 else -1.0
-
-                results.append({
-                    "eps": eps, "min_samples": ms,
-                    "n_clusters": n_clusters,
-                    "noise_ratio": round(noise_ratio, 3),
-                    "silhouette": round(float(score), 4),
-                    "valid": True,
-                })
-
-                if score > best["score"]:
-                    best = {
-                        "score": score,
-                        "eps": eps, "min_samples": ms,
-                        "n_clusters": n_clusters,
-                        "noise_ratio": noise_ratio,
-                    }
-            except Exception:
-                continue
-
-    df_results = pd.DataFrame(results)
-    valid_df = df_results[df_results["valid"]].sort_values("silhouette", ascending=False) if not df_results.empty else df_results
-
-    return {
-        "best_eps":         best.get("eps", eps_values[0]),
-        "best_min_samples": best.get("min_samples", min_samples_values[0]),
-        "best_score":       best.get("score", -1.0),
-        "best_n_clusters":  best.get("n_clusters", 0),
-        "best_noise_ratio": best.get("noise_ratio", 1.0),
-        "all_results":      valid_df.reset_index(drop=True) if not valid_df.empty else pd.DataFrame(),
-    }
+def _hier_sample(X):
+    """(rows used, their indices). Big datasets are sampled so the distance table stays small."""
+    if len(X) <= HIER_MAX_ROWS:
+        return X, None
+    idx = np.random.default_rng(42).choice(len(X), HIER_MAX_ROWS, replace=False)
+    return X[idx], idx
 
 
-#  helpers 
+def _extend_labels(X, idx, labels_sample):
+    """Give every row the cluster of its nearest sampled row (no-op when nothing was sampled)."""
+    if idx is None:
+        return labels_sample
+    nearest = NearestNeighbors(n_neighbors=1).fit(X[idx]).kneighbors(X, return_distance=False)[:, 0]
+    return np.asarray(labels_sample)[nearest]
 
 
-# 
-# Critères d'évaluation du clustering
-# 
+@st.cache_data(show_spinner="Building the AGNES tree…")
+def run_agnes(X, method):
+    Xs, idx = _hier_sample(X)
+    return linkage(Xs, method=method), idx
+
+
+def _splinter(sub):
+    """DIANA splinter group: start with the point farthest from the others, then move every point that is
+    closer to the splinter group than to the rest."""
+    m = len(sub)
+    in_a = np.zeros(m, dtype=bool)
+    first = int(np.argmax(sub.sum(axis=1)))
+    in_a[first] = True
+    sum_a = sub[:, first].copy()
+    sum_b = sub.sum(axis=1) - sub[:, first]
+    while True:
+        n_a, n_b = int(in_a.sum()), int((~in_a).sum())
+        if n_b <= 1:
+            break
+        gain = np.where(in_a, -np.inf, sum_b / (n_b - 1) - sum_a / n_a)
+        j = int(np.argmax(gain))
+        if gain[j] <= 0:
+            break
+        in_a[j] = True
+        sum_a += sub[:, j]
+        sum_b -= sub[:, j]
+    return in_a
+
+
+@st.cache_data(show_spinner="Building the DIANA tree…")
+def run_diana(X, k, k_draw=12):
+    """DIANA (divisive analysis): repeatedly split the cluster with the largest diameter.
+
+    Returns (labels for k clusters, linkage-style matrix for the dendrogram, sampled indices or None)."""
+    Xs, idx_s = _hier_sample(X)
+    n = len(Xs)
+    D = squareform(pdist(Xs))
+    stop = int(min(n, max(k, k_draw)))
+    nodes, diam, splits = {0: np.arange(n)}, {0: float(D.max())}, []
+    leaves, labels_k, nxt = {0}, None, 1
+    if k == 1:
+        labels_k = np.zeros(n, dtype=int)
+    while len(leaves) < stop:
+        cand = [c for c in leaves if len(nodes[c]) > 1]
+        if not cand:
+            break
+        c = max(cand, key=lambda i: diam[i])
+        ids = nodes[c]
+        in_a = _splinter(D[np.ix_(ids, ids)])
+        for part in (ids[in_a], ids[~in_a]):
+            nodes[nxt] = part
+            diam[nxt] = float(D[np.ix_(part, part)].max()) if len(part) > 1 else 0.0
+            nxt += 1
+        splits.append((c, nxt - 2, nxt - 1, diam[c]))
+        leaves.discard(c)
+        leaves.update({nxt - 2, nxt - 1})
+        if len(leaves) == k:
+            labels_k = np.empty(n, dtype=int)
+            for lab, leaf in enumerate(sorted(leaves)):
+                labels_k[nodes[leaf]] = lab
+    if labels_k is None:
+        labels_k = np.zeros(n, dtype=int)
+    # linkage-style matrix: complete linkage inside each final cluster, then the splits in reverse order
+    rows, cluster_id, size, rep = [], [n], {i: 1 for i in range(n)}, {}
+    for leaf in leaves:
+        pts = nodes[leaf]
+        if len(pts) == 1:
+            rep[leaf] = (int(pts[0]), 0.0)
+            continue
+        zl = linkage(squareform(D[np.ix_(pts, pts)], checks=False), method="complete")
+        ids = [int(p) for p in pts]
+        for a, b, h, _c in zl:
+            ga, gb = ids[int(a)], ids[int(b)]
+            size[cluster_id[0]] = size[ga] + size[gb]
+            rows.append([ga, gb, float(h), size[cluster_id[0]]])
+            ids.append(cluster_id[0])
+            cluster_id[0] += 1
+        rep[leaf] = (ids[-1], float(zl[-1, 2]))
+    for parent, a, b, h in reversed(splits):
+        (ga, ha), (gb, hb) = rep[a], rep[b]
+        h = max(h, ha, hb)
+        size[cluster_id[0]] = size[ga] + size[gb]
+        rows.append([ga, gb, h, size[cluster_id[0]]])
+        rep[parent] = (cluster_id[0], h)
+        cluster_id[0] += 1
+    return labels_k, np.array(rows, dtype=float), idx_s
+
+
+def numeric_matrix(frame, what):
+    """The selected columns as a float array, or None (after saying why) when they cannot be used."""
+    text = [c for c in frame.columns if not pd.api.types.is_numeric_dtype(frame[c])]
+    if text:
+        st.error(f"{what} needs numeric columns. These are text: {', '.join(map(str, text[:6]))}. "
+                 "Remove them from the selection or encode them in the normalisation step.")
+        return None
+    gaps = frame.columns[frame.isna().any()]
+    if len(gaps):
+        st.error(f"{what} needs complete data. Fill or remove the missing values first. "
+                 f"Columns with gaps: {', '.join(map(str, gaps[:6]))}.")
+        return None
+    return frame.to_numpy(dtype=float)
+
+
+def draw_dendrogram(Z, k, title):
+    palette = ['#3182ce', '#ed8936', '#38a169', '#e53e3e', '#805ad5']
+    fig, ax = plt.subplots(figsize=(5, 3))
+    cut = float(Z[-k, 2]) if 2 <= k <= len(Z) else None
+    dendrogram(Z, truncate_mode='lastp', p=min(12, len(Z) + 1), show_leaf_counts=True, ax=ax,
+               color_threshold=cut, above_threshold_color='#94a3b8',
+               link_color_func=lambda i: palette[i % 5])
+    if cut is not None:
+        ax.axhline(y=cut, color='#e53e3e', linestyle='--', alpha=0.8)
+    style_ax(ax, title, size=10)
+    ax.tick_params(labelsize=7)
+    plt.tight_layout()
+    st.pyplot(fig)
+
 
 def compute_inertia(X: np.ndarray, labels: np.ndarray) -> float:
     X = np.asarray(X, dtype=float)
@@ -408,7 +257,8 @@ def compute_silhouette(X: np.ndarray, labels: np.ndarray) -> float | None:
     if len(set(valid_labels)) < 2 or mask.sum() < 2:
         return None
     try:
-        return round(float(_sil(X[mask], valid_labels)), 4)
+        sample = 5000 if mask.sum() > 5000 else None        # silhouette is O(n²): sample large datasets
+        return round(float(_sil(X[mask], valid_labels, sample_size=sample, random_state=42)), 4)
     except Exception:
         return None
 
@@ -458,7 +308,7 @@ def build_metrics_table(
             bcss += len(pts) * float(((mu - global_centroid) ** 2).sum())
 
         rows.append({
-            "Méthode":              method,
+            "Method":              method,
             "Inertie W ↓":         compute_inertia(X, labels),
             "Silhouette ↑":        compute_silhouette(X, labels),
             "Davies-Bouldin ↓":    compute_davies_bouldin(X, labels),
@@ -466,10 +316,23 @@ def build_metrics_table(
             "BCSS ↑":              round(bcss, 4),
         })
 
-    return pd.DataFrame(rows).set_index("Méthode")
+    return pd.DataFrame(rows).set_index("Method")
+
+@st.cache_data(show_spinner="Computing the metrics…")
+def cached_metrics_table(X, clusterings):
+    return build_metrics_table(X, clusterings)
+
 
 #  page config 
 st.set_page_config(page_title="FD", layout="wide", page_icon="")
+
+import sys as _sys
+_need = {"ui_helpers": "8", "supervised_ui": "7", "supervised_models": "9", "preprocessing_pipeline": "9"}
+_outdated = [m + ".py" for m, v in _need.items() if getattr(_sys.modules.get(m), "__version__", None) != v]
+if _outdated:
+    st.error("These files are out of date: " + ", ".join(_outdated) + ". Replace them with the latest versions "
+             "(all files must be replaced together), then stop the app (Ctrl+C) and start it again.")
+    st.stop()
 
 #  global CSS 
 st.markdown("""
@@ -1203,6 +1066,138 @@ st.markdown("""
 /* tabs: room for the shadow */
 [data-baseweb="tabs"] { overflow: visible !important; padding: 2px 2px 10px; }
 
+/* buttons and tab bars: the same card look as the mode switch */
+.stButton > button, [data-testid="stDownloadButton"] > button {
+    background: #ffffff !important; color: var(--ink) !important;
+    border: 1.5px solid rgba(49,130,206,.28) !important; border-radius: 14px !important;
+    box-shadow: var(--shadow-sm) !important; font-weight: 600 !important; padding: 10px 22px !important;
+    transition: transform .15s, box-shadow .15s, border-color .15s !important;
+}
+.stButton > button p, [data-testid="stDownloadButton"] > button p { color: var(--ink) !important; }
+.stButton > button:hover { transform: translateY(-2px) !important; box-shadow: var(--shadow-md) !important; border-color: #3182ce !important; }
+.stButton > button[kind="primary"], .stButton > button[data-testid="stBaseButton-primary"] {
+    background: linear-gradient(135deg, #3182ce, #4299e1) !important; border-color: transparent !important;
+    box-shadow: 0 6px 16px rgba(49,130,206,.3) !important;
+}
+.stButton > button[kind="primary"] p, .stButton > button[data-testid="stBaseButton-primary"] p { color: #ffffff !important; }
+.stButton > button:disabled { opacity: .45; transform: none !important; box-shadow: none !important; }
+[data-baseweb="tab-list"] { background: transparent !important; border: none !important; box-shadow: none !important; padding: 2px !important; gap: 10px !important; }
+[data-baseweb="tab"] {
+    height: 52px !important; padding: 0 24px !important; background: #ffffff !important;
+    border: 1.5px solid rgba(49,130,206,.28) !important; border-radius: 14px !important;
+    box-shadow: var(--shadow-sm) !important; transition: transform .15s, box-shadow .15s !important;
+}
+[data-baseweb="tab"]:hover { transform: translateY(-2px); box-shadow: var(--shadow-md) !important; }
+[data-baseweb="tab"][aria-selected="true"] { background: linear-gradient(135deg, #3182ce, #4299e1) !important; border-color: transparent !important; box-shadow: 0 6px 16px rgba(49,130,206,.3) !important; }
+
+/* buttons: also match the newer Streamlit markup (data-testid) */
+button[data-testid="stBaseButton-secondary"], [data-testid="stButton"] button[kind="secondary"] {
+    background: #ffffff !important; background-color: #ffffff !important; color: var(--ink) !important;
+    border: 1.5px solid rgba(49,130,206,.28) !important; border-radius: 14px !important;
+    box-shadow: var(--shadow-sm) !important; font-weight: 600 !important;
+}
+button[data-testid="stBaseButton-secondary"] *, [data-testid="stButton"] button[kind="secondary"] * { color: var(--ink) !important; }
+button[data-testid="stBaseButton-secondary"]:hover { border-color: #3182ce !important; box-shadow: var(--shadow-md) !important; }
+button[data-testid="stBaseButton-primary"], [data-testid="stButton"] button[kind="primary"] {
+    background: linear-gradient(135deg, #3182ce, #4299e1) !important; color: #ffffff !important;
+    border: none !important; border-radius: 14px !important; box-shadow: 0 6px 16px rgba(49,130,206,.3) !important; font-weight: 600 !important;
+}
+button[data-testid="stBaseButton-primary"] *, [data-testid="stButton"] button[kind="primary"] * { color: #ffffff !important; }
+
+/* tab selector: pill buttons with comfortable spacing */
+[class*="st-key-pilltabs_"] { margin: 6px 0 16px; }
+[class*="st-key-pilltabs_"] [data-testid="stHorizontalBlock"] { flex-wrap: wrap !important; gap: 12px !important; justify-content: flex-start !important; }
+[class*="st-key-pilltabs_"] [data-testid="stColumn"] { width: auto !important; flex: 0 0 auto !important; min-width: 0 !important; }
+[class*="st-key-pilltabs_"] button {
+    height: 44px !important; padding: 0 24px !important; border-radius: 999px !important;
+    font-size: 15px !important; font-weight: 700 !important; white-space: nowrap !important;
+    box-shadow: none !important; transition: background .15s, box-shadow .15s, transform .15s !important;
+}
+[class*="st-key-pilltabs_"] button[data-testid="stBaseButton-secondary"], [class*="st-key-pilltabs_"] button[kind="secondary"] {
+    background: #eff6ff !important; border: 1px solid rgba(49,130,206,.30) !important; color: #2b6cb0 !important;
+}
+[class*="st-key-pilltabs_"] button[data-testid="stBaseButton-secondary"] *, [class*="st-key-pilltabs_"] button[kind="secondary"] * { color: #2b6cb0 !important; }
+[class*="st-key-pilltabs_"] button[data-testid="stBaseButton-secondary"]:hover { background: #dbeafe !important; border-color: #3182ce !important; transform: translateY(-1px) !important; }
+[class*="st-key-pilltabs_"] button[data-testid="stBaseButton-primary"], [class*="st-key-pilltabs_"] button[kind="primary"] {
+    background: linear-gradient(135deg, #3182ce, #4299e1) !important; border: 1px solid transparent !important;
+    box-shadow: 0 6px 16px rgba(49,130,206,.30) !important;
+}
+[class*="st-key-pilltabs_"] button[data-testid="stBaseButton-primary"] *, [class*="st-key-pilltabs_"] button[kind="primary"] * { color: #ffffff !important; }
+
+/* pill selector (replaces the tab bar: no underline at all) */
+[data-testid="stButtonGroup"] button[data-testid="stBaseButton-pills"], [data-testid="stButtonGroup"] button[data-testid="stBaseButton-pillsActive"] {
+    height: 44px !important; padding: 0 22px !important; border-radius: 999px !important;
+    background: var(--blue-50) !important; border: 1px solid rgba(49,130,206,.25) !important; box-shadow: none !important;
+}
+[data-testid="stButtonGroup"] button[data-testid="stBaseButton-pills"] * { color: var(--blue) !important; font-weight: 700 !important; font-size: 15px !important; }
+[data-testid="stButtonGroup"] button[data-testid="stBaseButton-pills"]:hover { background: #dbeafe !important; }
+[data-testid="stButtonGroup"] button[data-testid="stBaseButton-pillsActive"] {
+    background: linear-gradient(135deg, #3182ce, #4299e1) !important; border-color: transparent !important;
+    box-shadow: 0 4px 12px rgba(49,130,206,.3) !important;
+}
+[data-testid="stButtonGroup"] button[data-testid="stBaseButton-pillsActive"] * { color: #ffffff !important; font-weight: 700 !important; font-size: 15px !important; }
+[data-testid="stButtonGroup"] { gap: 10px !important; flex-wrap: wrap !important; }
+
+/* tabs as pills (same look as the algorithm chips) */
+[role="tablist"], [data-baseweb="tab-list"] {
+    background: transparent !important; border: none !important; box-shadow: none !important;
+    padding: 2px 0 !important; gap: 10px !important; flex-wrap: wrap !important;
+}
+[role="tab"], [data-baseweb="tab"] {
+    height: 44px !important; padding: 0 22px !important; border-radius: 999px !important;
+    background: var(--blue-50) !important; border: 1px solid rgba(49,130,206,.25) !important;
+    box-shadow: none !important; transform: none !important; transition: background .15s, box-shadow .15s !important;
+}
+[role="tab"] *, [data-baseweb="tab"] * { color: var(--blue) !important; font-weight: 700 !important; font-size: 15px !important; }
+[role="tab"]:hover, [data-baseweb="tab"]:hover { background: #dbeafe !important; transform: none !important; box-shadow: none !important; }
+[role="tab"][aria-selected="true"], [data-baseweb="tab"][aria-selected="true"] {
+    background: linear-gradient(135deg, #3182ce, #4299e1) !important; border-color: transparent !important;
+    box-shadow: 0 4px 12px rgba(49,130,206,.3) !important;
+}
+[role="tab"][aria-selected="true"] *, [data-baseweb="tab"][aria-selected="true"] * { color: #ffffff !important; }
+[role="tablist"]::after, [role="tablist"]::before, [role="tab"]::after, [role="tab"]::before { display: none !important; content: none !important; }
+[data-baseweb="tab-highlight"], [data-baseweb="tab-border"] { display: none !important; background: transparent !important; height: 0 !important; }
+[role="tablist"] > :not([role="tab"]) { display: none !important; }
+[role="tablist"] { border-bottom: 0 !important; }
+[role="tab"][aria-selected="true"] { border-bottom: 1px solid transparent !important; text-decoration: none !important; }
+
+/* widgets: only the input box is white. Labels and wrappers stay transparent on the page background */
+[data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] *,
+[data-testid="stSelectbox"], [data-testid="stMultiSelect"], [data-testid="stNumberInput"], [data-testid="stTextInput"],
+[data-testid="stSelectbox"] > div, [data-testid="stMultiSelect"] > div, [data-testid="stNumberInput"] > div, [data-testid="stTextInput"] > div,
+[data-testid="stSelectbox"] [data-baseweb="select"], [data-testid="stMultiSelect"] [data-baseweb="select"] {
+    background: transparent !important; background-color: transparent !important; border: none !important; box-shadow: none !important;
+}
+[data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] * { color: var(--ink-2) !important; font-weight: 600 !important; }
+[data-testid="stSelectbox"] [data-baseweb="select"] > div, [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
+[data-testid="stNumberInput"] [data-baseweb="input"], [data-testid="stTextInput"] [data-baseweb="input"] {
+    background: #ffffff !important; background-color: #ffffff !important;
+    border: 1px solid rgba(49,130,206,.35) !important; border-radius: 10px !important; overflow: hidden;
+}
+[data-testid="stNumberInput"] [data-baseweb="base-input"], [data-testid="stTextInput"] [data-baseweb="base-input"],
+[data-testid="stNumberInput"] input, [data-testid="stTextInput"] input {
+    background: transparent !important; background-color: transparent !important; border: none !important; box-shadow: none !important;
+}
+[data-testid="stNumberInput"] button { background: #eff6ff !important; border: none !important; }
+
+/* widgets (stronger): everything inside a widget is transparent, then only the input box is painted white */
+.stApp [data-testid="stSelectbox"], .stApp [data-testid="stSelectbox"] *,
+.stApp [data-testid="stMultiSelect"], .stApp [data-testid="stMultiSelect"] *,
+.stApp [data-testid="stNumberInput"], .stApp [data-testid="stNumberInput"] *,
+.stApp [data-testid="stTextInput"], .stApp [data-testid="stTextInput"] *,
+.stApp [data-testid="stSlider"], .stApp [data-testid="stCheckbox"], .stApp [data-testid="stRadio"],
+.stApp [data-testid="stWidgetLabel"], .stApp [data-testid="stWidgetLabel"] * {
+    background: transparent !important; background-color: transparent !important; box-shadow: none !important;
+}
+.stApp [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+.stApp [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
+.stApp [data-testid="stNumberInput"] [data-baseweb="input"],
+.stApp [data-testid="stTextInput"] [data-baseweb="input"] {
+    background: #ffffff !important; background-color: #ffffff !important;
+    border: 1px solid rgba(49,130,206,.35) !important; border-radius: 10px !important;
+}
+.stApp [data-testid="stNumberInput"] button { background: #eff6ff !important; }
+
 /* leftover dark spots */
 [data-testid="stFileUploaderFile"], [data-testid="stFileUploaderFile"] * { background: #ffffff !important; color: var(--ink) !important; }
 [data-testid="stFileUploaderFile"] { border: 1px solid var(--line) !important; border-radius: 12px !important; margin-top: 8px; }
@@ -1391,12 +1386,10 @@ embed_html("""
     <span class="pill">K-Means</span>
     <span class="pill">AGNES</span>
     <span class="pill">DIANA</span>
-    <span class="pill">DBSCAN</span>
-    <span class="pill">DENCLUE</span>
     <span class="pill">k-NN</span>
     <span class="pill">C4.5</span>
     <span class="pill">CART</span>
-    <span class="pill">Regression</span>
+    <span class="pill">Linear regression</span>
     <span class="pill">MLP</span>
   </div>
 </div>
@@ -1405,7 +1398,7 @@ embed_html("""
 (function(){
   const words = [
     "Data Mining","Fouille de Données","Data Cleaning",
-    "K-Means","AGNES","DIANA","DBSCAN","DENCLUE",
+    "K-Means","AGNES","DIANA",
     "Normalisation","Clustering","Classification","k-NN","C4.5","CART","MLP"
   ];
   let wi=0, ci=0, deleting=false, pause=0;
@@ -1449,8 +1442,8 @@ with keyed_container("mode_switch"):
 
 mode = st.session_state.app_mode
 _MODE_ALGOS = {
-    "unsup": ["K-Means", "AGNES", "DIANA", "DBSCAN", "DENCLUE"],
-    "sup": ["k-NN", "C4.5", "CART", "Regression", "MLP"],
+    "unsup": ["K-Means", "AGNES", "DIANA"],
+    "sup": ["k-NN", "Naive Bayes", "C4.5", "CART", "Linear regression", "MLP"],
 }
 st.markdown(
     '<div class="mode-caption">' + "".join(f'<span class="dm-chip">{a}</span>' for a in _MODE_ALGOS[mode]) + "</div>",
@@ -1461,19 +1454,64 @@ st.markdown(
 st.markdown("""
 <div class="upload-header">
   <span class="dm-chip">Get started</span>
-  <div class="upload-title">Import Your Dataset</div>
+  <div class="upload-title">Import your dataset</div>
   <div class="upload-subtitle">
-    Drag & drop your file or browse
-    <small>Supported formats: CSV, ARFF • Max size: 200MB</small>
+    Drag and drop a file, or browse
+    <small>CSV or ARFF, up to 200 MB</small>
   </div>
 </div>
 """, unsafe_allow_html=True)
 
 uploaded_file = st.file_uploader(
-    "Drag & drop your file here, or click to browse",
+    "Upload a CSV or ARFF file",
     type=["csv", "arff"],
     label_visibility="visible"
 )
+
+# Values that mean "no data" in real-world files. pandas only knows a few of them.
+MISSING_TOKENS = {
+    "", "?", "-", "--", "---", "na", "n/a", "n.a.", "n.a", "#n/a", "#na", "nan",
+    "null", "nil", "none", "missing", "unknown", "undefined", "not available", "not applicable",
+    "no data", "empty", "blank", "#value!", "#div/0!", "<na>", "inf", "-inf", "+inf",
+}
+
+
+def normalize_missing(frame):
+    """Turn every common "no data" marker into NaN, then re-detect numeric columns."""
+    frame = frame.copy()
+    for col in frame.columns:
+        s = frame[col]
+        if pd.api.types.is_numeric_dtype(s) or pd.api.types.is_datetime64_any_dtype(s):
+            frame[col] = s.replace([np.inf, -np.inf], np.nan) if pd.api.types.is_float_dtype(s) else s
+            continue
+        cleaned = s.map(lambda v: v.strip() if isinstance(v, str) else v)
+        is_missing = cleaned.map(lambda v: isinstance(v, str) and v.lower() in MISSING_TOKENS)
+        cleaned = cleaned.mask(is_missing, np.nan)
+        # a numeric column that held "?" was read as text: convert it back when every other value is a number
+        as_num = pd.to_numeric(cleaned, errors="coerce")
+        if cleaned.notna().any() and as_num.notna().sum() == cleaned.notna().sum():
+            cleaned = as_num
+        frame[col] = cleaned
+    return frame
+
+
+def find_zero_candidates(frame):
+
+    out = []
+    for col in frame.columns:
+        s = frame[col]
+        if not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+            continue
+        d = s.dropna()
+        zeros = int((d == 0).sum())
+        if zeros == 0 or d.nunique() <= 2 or zeros / max(len(d), 1) >= 0.6:
+            continue
+        nonzero = d[d != 0]
+        likely = bool((nonzero > 0).all() and nonzero.nunique() >= 20 and zeros / len(d) < 0.55)
+        out.append({"Column": str(col), "Zeros": zeros, "% of rows": round(100 * zeros / len(d), 1),
+                    "Likely missing": "Yes" if likely else ""})
+    return out
+
 
 #  LOAD DATA 
 df = None
@@ -1488,8 +1526,18 @@ if uploaded_file is not None:
         for _c in df.columns:  # nominal attributes come back as bytes
             if not pd.api.types.is_numeric_dtype(df[_c]):
                 df[_c] = df[_c].apply(lambda v: v.decode('utf-8') if isinstance(v, bytes) else v)
+    if df is not None:
+        df = normalize_missing(df)
+        # zeros that may really mean "no value" (e.g. blood pressure = 0): the user decides, column by column
+        _zero_info = find_zero_candidates(df)
+        if st.session_state.get("zero_file") != filename:
+            st.session_state["zero_file"] = filename
+            st.session_state["zero_cols"] = []
+        for _zc in st.session_state.get("zero_cols", []):
+            if _zc in df.columns:
+                df[_zc] = df[_zc].replace(0, np.nan)
     else:
-        st.error("Unsupported file type.")
+        st.error("This file type isn't supported. Upload a CSV or ARFF file.")
 
 # ─────────────────────── Exploration helpers ───────────────────────
 from matplotlib.colors import LinearSegmentedColormap, ListedColormap
@@ -1614,8 +1662,8 @@ def target_distribution(ax, s, title, color, order=None):
 def _cluster_default(d):
     """Clustering features: every column except the chosen target (if any)."""
     t = globals().get("target_col")
-    cols = [c for c in d.columns if c != t]
-    return cols or d.columns.tolist()
+    numeric = [c for c in d.columns if pd.api.types.is_numeric_dtype(d[c])]
+    return [c for c in numeric if c != t] or numeric or d.columns.tolist()
 
 
 def column_health(data):
@@ -1665,7 +1713,7 @@ if df is not None:
     top_nav(mode)
     file_chip(uploaded_file.name, uploaded_file.size, df.shape[0], df.shape[1])
 
-    section_header("Dataset overview", "Preview, quality, distributions and relationships — one tab each, so nothing scrolls forever.", 1, "sec-overview")
+    section_header("Dataset overview", "Preview the data, check its quality, and explore distributions and relationships.", 1, "sec-overview")
     numcols = df.select_dtypes(include="number").columns.tolist()
     catcols = [c for c in df.columns if c not in numcols]
     _n_num = len(numcols)
@@ -1674,11 +1722,27 @@ if df is not None:
     stat_cards([
         ("rows", "Rows", f"{df.shape[0]:,}", "observations", ""),
         ("cols", "Columns", f"{df.shape[1]}", "attributes", ""),
-        ("num", "Numeric cols", f"{_n_num}", f"{_n_num/max(df.shape[1],1):.0%} of columns", ""),
+        ("num", "Numeric columns", f"{_n_num}", f"{_n_num/max(df.shape[1],1):.0%} of columns", ""),
         ("warn" if _n_miss else "ok", "Missing values", f"{_n_miss:,}", "cells missing", "warn" if _n_miss else "ok"),
     ])
 
-    glance_tab, *eda_tabs = st.tabs(["At a glance", "Preview", "Quality", "Numeric", "Categorical", "Relationships", "Column explorer"])
+    if _zero_info:
+        with st.container(border=True):
+            st.markdown("**Zeros found in numeric columns**")
+            st.caption("In some datasets a 0 really means “no value” (for example a blood pressure or a BMI of 0). "
+                       "Choose the columns where 0 should count as a missing value. They are then handled "
+                       "like any other missing value.")
+            show_table(pd.DataFrame(_zero_info))
+            _opts = [r["Column"] for r in _zero_info]
+            _likely = [r["Column"] for r in _zero_info if r["Likely missing"]]
+            z1, z2 = st.columns([4, 1.4])
+            z1.multiselect("Treat 0 as missing in", _opts, key="zero_cols", placeholder="No column selected")
+            if _likely:
+                z2.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+                z2.button("Select the likely ones", key="zero_likely_btn",
+                          on_click=lambda: st.session_state.__setitem__("zero_cols", _likely))
+
+    glance_tab, *eda_tabs = pill_tabs(["At a glance", "Preview", "Quality", "Numeric", "Categorical", "Relationships", "Column explorer"], "eda_tabs")
 
     # ─────────────────────────── At a glance ───────────────────────────
     with glance_tab:
@@ -1711,7 +1775,7 @@ if df is not None:
             if s.isna().any():
                 ax.text(.99, 1.02, f"{s.isna().mean():.0%} missing", transform=ax.transAxes, ha="right", va="bottom", fontsize=7, color="#c05621")
         fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-        st.caption("Blue = numeric, green = categorical (top 5 values). Orange text = missing values; an orange title marks your target.")
+        st.caption("Blue bars are numeric columns and green bars are categorical (top 5 values). Orange text shows missing values, and an orange title marks the target.")
 
 
     # ───────────────────────────── Preview ─────────────────────────────
@@ -1782,7 +1846,7 @@ if df is not None:
             if mostly_empty:
                 st.markdown(f"- **>30% missing**: {_names(mostly_empty)}")
             if not (_n_dup or const or id_like or mostly_empty):
-                st.success("Nothing suspicious found.")
+                st.success("No issues found.")
 
         with st.expander("Per-column quality table", expanded=False):
             show_table(column_health(df))
@@ -1831,9 +1895,9 @@ if df is not None:
                 fig.tight_layout(); st.pyplot(fig); plt.close(fig)
             else:
                 st.info("Select at least one column.")
-            with st.expander("Numeric summary — five-number summary, skew & outliers", expanded=True):
+            with st.expander("Numeric summary (five-number summary, skew and outliers)", expanded=True):
                 show_table(numeric_profile(df, numcols))
-                st.caption("Outliers use the 1.5 × IQR rule. |Skew| > 1 is flagged as skewed.")
+                st.caption("Outliers follow the 1.5 × IQR rule. A column is flagged as skewed when |skew| is above 1.")
 
     # ──────────────────────────── Categorical ────────────────────────────
     with eda_tabs[3]:
@@ -1871,7 +1935,7 @@ if df is not None:
     # ──────────────────────────── Relationships ────────────────────────────
     with eda_tabs[4]:
         if len(numcols) < 2:
-            st.info("Need at least two numeric columns for relationships.")
+            st.info("Relationships need at least two numeric columns.")
         else:
             corr = df[numcols].corr()
             r1, r2 = st.columns([1.3, 1])
@@ -1907,7 +1971,7 @@ if df is not None:
                     ax.axvline(0, color="#94a3b8", lw=.8); ax.set_xlim(-1.2, 1.2)
                     style_ax(ax); ax.tick_params(axis="y", labelsize=7)
                     fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-                    st.caption("Blue = move together, orange = move in opposite directions." + (" Labels show only the part of each name that differs — full names are in the Column explorer." if any(k != v for k, v in _lm.items()) else ""))
+                    st.caption("Blue: the columns rise together. Orange: one rises as the other falls." + (" Labels show only the part of each name that differs. Full names are in the Column explorer." if any(k != v for k, v in _lm.items()) else ""))
 
             panel_title("Compare two attributes")
             s1, s2, s3 = st.columns(3)
@@ -2021,10 +2085,10 @@ if df is not None:
 target_col = None
 if df is not None:
     section_header("Target & data types",
-                   "Pick what to predict (optional for clustering), choose its type, and fix column types — before any cleaning.",
+                   "Choose the column to predict (optional for clustering) and check each column's type before cleaning.",
                    2, "sec-target")
     work = df.copy()
-    tab_tgt, tab_types = st.tabs(["Target variable", "Column types"])
+    tab_tgt, tab_types = pill_tabs(["Target variable", "Column types"], "tgt_tabs")
 
     # ── Column types (computed first: the target is converted on the retyped data) ──
     with tab_types:
@@ -2068,10 +2132,10 @@ if df is not None:
             st.success(f"{len(notes)} column(s) converted: " + ", ".join(f"`{short_label(c, 20)}` → {t}" for c, t, _ in notes))
             for c, t, lost in notes:
                 if lost > 0:
-                    st.warning(f"`{short_label(c, 30)}`: {lost:,} value(s) could not be read as {t.lower()} and became missing. "
-                               "Try “Numeric (label-encode)” for text categories.")
+                    st.warning(f"`{short_label(c, 30)}`: {lost:,} value(s) could not be read as {t.lower()} and are now missing. "
+                               "For text categories, try “Numeric (label-encode)”.")
         else:
-            st.caption("Pick a new type in the “Convert to” column to change how a column is treated. Nothing changes until you do.")
+            st.caption("Choose a type in the “Convert to” column to change how a column is read.")
 
     # ── Target variable ──
     with tab_tgt:
@@ -2082,7 +2146,7 @@ if df is not None:
             tgt_name = st.selectbox("Target column", [NONE] + cols_work, index=(len(cols_work) if mode == "sup" else 0),
                                     key="tgt_col_sel", format_func=lambda c: c if c == NONE else short_label(c, 36))
             if tgt_name == NONE:
-                st.info("No target selected. That's fine for clustering — for supervised learning, pick the column to predict.")
+                st.info("No target selected. Clustering doesn't need one. For supervised learning, choose the column to predict.")
             else:
                 src = work[tgt_name]
                 src_num = is_plain_numeric(src)
@@ -2130,7 +2194,7 @@ if df is not None:
                                     if len(custom) == len(cats) and len(set(custom)) == len(custom):
                                         labels = custom
                                     else:
-                                        st.warning(f"You gave {len(custom)} name(s) but there are {len(cats)} unique classes — using automatic names.")
+                                        st.warning(f"You gave {len(custom)} name(s) but there are {len(cats)} unique classes, so automatic names were used.")
                                 new_t = binned.cat.rename_categories(labels).astype(object)
                                 order, binned_done = labels, True
                                 mapping = pd.DataFrame({"Class": labels, "Range": [f"{_num(iv.left)} → {_num(iv.right)}" for iv in cats]})
@@ -2169,7 +2233,7 @@ if df is not None:
 
         with c_vis:
             if tgt_name != NONE:
-                panel_title("Target distribution — before → after")
+                panel_title("Target distribution before and after")
                 fig, (a1, a2) = plt.subplots(1, 2, figsize=(7.6, 3.1))
                 target_distribution(a1, src, "Before", _BLUE)
                 target_distribution(a2, new_t, "After" if ttype != type_opts[0] else "After (unchanged)", _ORANGE, order)
@@ -2214,7 +2278,7 @@ if df is not None and mode == "unsup":
             st.info("Duplicates removed.")
         else:
             df_no_duplicates = df.copy()
-            st.info("ℹ Duplicates kept.")
+            st.info("Duplicates kept.")
 
 # ADDITIONAL CLEANING
 if df_no_duplicates is not None:
@@ -2235,7 +2299,7 @@ if df_no_duplicates is not None:
 # 
 df_cleaned = None
 if df_no_duplicates is not None:
-    section_header('Missing values', 'Decide how to treat each incomplete attribute.', 5, None)
+    section_header('Missing values', 'Choose how to handle missing values in each column.', 5, None)
     with st.expander("Handle missing values", expanded=True):
         missing_info = df_no_duplicates.isnull().sum()
         missing_cols = missing_info[missing_info > 0]
@@ -2245,13 +2309,13 @@ if df_no_duplicates is not None:
             df_cleaned = df_no_duplicates.copy()
         else:
             st.warning("Missing values detected.")
-            show_table(missing_cols.reset_index().rename(columns={'index':'Column', 0:'Missing Count'}))
+            show_table(missing_cols.reset_index().rename(columns={'index':'Column', 0:'Missing count'}))
             df_cleaned = df_no_duplicates.copy()
 
             for col in missing_cols.index:
-                st.markdown(f"### Attribute: `{col}`")
+                st.markdown(f"### Column: `{col}`")
                 choice = st.radio(
-                    f"How to handle missing values in `{col}` ?",
+                    f"How should missing values in `{col}` be handled?",
                     ("Do nothing", "Drop rows", "Drop column", "Replace with mean", "Replace with mode"),
                     key=f"missing_{col}"
                 )
@@ -2283,14 +2347,14 @@ if df_no_duplicates is not None:
             st.markdown("### Data after cleaning")
             show_table(df_cleaned.head())
             if df_cleaned.isnull().sum().sum() == 0 and df_cleaned.duplicated().sum() == 0:
-                st.success("DataFrame is clean — no missing values or duplicates!")
+                st.success("No missing values or duplicates left.")
 
 # 
 # NORMALISATION
 # 
 df_normalized = None
 if df_cleaned is not None:
-    section_header('Normalisation', 'Put attributes on a comparable scale.', 6, 'sec-normalisation')
+    section_header('Normalisation', 'Scale numeric columns so they can be compared.', 6, 'sec-normalisation')
     with st.expander("Manage normalisation", expanded=True):
         non_numeric_cols = [col for col in df_cleaned.columns if not pd.api.types.is_numeric_dtype(df_cleaned[col])]
         numeric_cols = [col for col in df_cleaned.columns if pd.api.types.is_numeric_dtype(df_cleaned[col])]
@@ -2299,11 +2363,11 @@ if df_cleaned is not None:
             st.warning("Non-numeric columns detected.")
             if st.checkbox("Label-encode non-numeric columns?"):
                 for col in non_numeric_cols:
-                    df_cleaned[col] = df_cleaned[col].astype('category').cat.codes
+                    df_cleaned[col] = df_cleaned[col].astype('category').cat.codes.replace(-1, np.nan)
                 numeric_cols = [col for col in df_cleaned.columns if pd.api.types.is_numeric_dtype(df_cleaned[col])]
-                st.success("Columns encoded ")
+                st.success("Columns encoded.")
         else:
-            st.success("All columns are already numeric ")
+            st.success("All columns are already numeric.")
 
         if numeric_cols:
             remaining_cols = numeric_cols.copy()
@@ -2319,15 +2383,15 @@ if df_cleaned is not None:
                 if mx != mn:
                     df_normalized[col] = (df_cleaned[col] - mn) / (mx - mn)
                 else:
-                    st.warning(f"No variation in '{col}', Min-Max skipped.")
+                    st.warning(f"'{col}' has a single value, so Min-Max was skipped.")
             for col in zscore_cols:
                 mean, std = df_cleaned[col].mean(), df_cleaned[col].std()
                 if std != 0:
                     df_normalized[col] = (df_cleaned[col] - mean) / std
                 else:
-                    st.warning(f"No variation in '{col}', Z-Score skipped.")
+                    st.warning(f"'{col}' has a single value, so Z-Score was skipped.")
 
-            st.subheader("Preview after normalisation:")
+            st.subheader("Preview after normalisation")
             show_table(df_normalized)
         else:
             st.info("No numeric columns available.")
@@ -2338,7 +2402,7 @@ if df_cleaned is not None:
 inertia = None
 K = None
 if df_normalized is not None and mode == "unsup":
-    section_header('Optimal clusters — elbow method', 'Find a sensible number of clusters before running the algorithms.', 7, 'sec-model')
+    section_header('Number of clusters', 'Use the elbow method to find a starting value for k.', 7, 'sec-model')
     with st.expander("Elbow Method", expanded=True):
         clustering_cols = st.multiselect(
             "Columns for clustering:",
@@ -2346,28 +2410,26 @@ if df_normalized is not None and mode == "unsup":
             default=_cluster_default(df_normalized)
         )
         if clustering_cols:
-            X_elbow = df_normalized[clustering_cols]
-            max_k = st.slider("Max clusters to test (K)", min_value=2, max_value=20, value=10)
-            inertia = []
-            K = range(1, max_k + 1)
-            for k in K:
-                km = KMeans(n_clusters=k, random_state=42, n_init=10)
-                km.fit(X_elbow)
-                inertia.append(km.inertia_)
-            fig, ax = plt.subplots(figsize=(8, 4))
-            ax.plot(list(K), inertia, 'o-', color='#3182ce', linewidth=2, markersize=8, markerfacecolor='#ed8936', markeredgecolor='#ffffff', markeredgewidth=1.5)
-            ax.set_xlabel('Number of clusters (k)', color='#2b6cb0')
-            ax.set_ylabel('Inertia', color='#2b6cb0')
-            ax.set_title('Elbow Method', fontsize=13, color='#0f172a')
-            ax.set_facecolor('#f8fafc')
-            fig.patch.set_facecolor('#ffffff')
-            ax.tick_params(colors='#475569')
-            ax.grid(axis='y', alpha=0.5, color='#cbd5e0')
-            ax.spines['bottom'].set_color('#cbd5e0')
-            ax.spines['top'].set_color('#cbd5e0')
-            ax.spines['right'].set_color('#cbd5e0')
-            ax.spines['left'].set_color('#cbd5e0')
-            st.pyplot(fig)
+            X_e = numeric_matrix(df_normalized[clustering_cols], "The elbow curve")
+            if X_e is None:
+                pass
+            elif len(X_e) < 3:
+                st.warning("At least 3 rows are needed.")
+            else:
+                max_k = st.slider("Max clusters to test (K)", min_value=2, max_value=min(20, len(X_e) - 1),
+                                  value=min(10, len(X_e) - 1))
+                if len(X_e) > 20000:        # the elbow shape does not need every row
+                    X_e = X_e[np.random.default_rng(42).choice(len(X_e), 20000, replace=False)]
+                inertia = elbow_inertia(X_e, max_k)
+                K = range(1, max_k + 1)
+                fig, ax = plt.subplots(figsize=(8, 4))
+                ax.plot(list(K), inertia, 'o-', color='#3182ce', linewidth=2, markersize=8, markerfacecolor='#ed8936',
+                        markeredgecolor='#ffffff', markeredgewidth=1.5)
+                ax.set_xlabel('Number of clusters (k)', color='#2b6cb0')
+                ax.set_ylabel('Inertia', color='#2b6cb0')
+                style_ax(ax, 'Elbow method', size=13)
+                ax.grid(axis='y', alpha=0.5, color='#cbd5e0')
+                st.pyplot(fig)
         else:
             st.warning("Select at least one column.")
 
@@ -2376,14 +2438,14 @@ if inertia is not None and len(inertia) >= 3:
     second_deltas = np.diff(deltas)
     k_optimal_index = np.argmax(second_deltas) + 2
     k_optimal = list(K)[k_optimal_index - 1]
-    st.success(f"  Suggested optimal number of clusters: **{k_optimal}**")
+    st.success(f"Suggested number of clusters: **{k_optimal}**")
 
 # 
 # CLUSTERING
 # 
 if df_normalized is not None and mode == "unsup":
-    section_header('Clustering', 'Choose your algorithms, tune them and compare the results.', 8, None)
-    st.markdown("#### Select parameters")
+    section_header('Clustering', 'Pick the algorithms to run, adjust their settings and compare the results.', 8, None)
+    st.markdown("#### Settings")
 
     clustering_cols_2 = st.multiselect(
         "Columns for clustering:",
@@ -2393,270 +2455,44 @@ if df_normalized is not None and mode == "unsup":
     )
 
     if clustering_cols_2:
-        X = df_normalized[clustering_cols_2].copy()
-        apply_methods = st.multiselect(
-            "Clustering methods:",
-            ["KMeans", "AGNES", "DIANA", "DBSCAN", "DENCLUE"],
-            default=["KMeans", "AGNES"]
-        )
-        needs_k = any(m in apply_methods for m in ["KMeans", "AGNES", "DIANA"])
-        nb_clusters = st.number_input("Number of clusters:", min_value=2, max_value=20, value=3, step=1) if needs_k else 3
-        pca = PCA(n_components=2)
-        X_pca = pca.fit_transform(X)
+        Xv = numeric_matrix(df_normalized[clustering_cols_2], "Clustering")
+        if Xv is None:
+            st.stop()
+        n_rows = len(Xv)
+        if n_rows < 3:
+            st.warning("At least 3 rows are needed for clustering.")
+            st.stop()
+        apply_methods = st.multiselect("Clustering methods:", ["KMeans", "AGNES", "DIANA"], default=["KMeans", "AGNES"])
+        needs_k = len(apply_methods) > 0
+        k_top = min(20, n_rows - 1)
+        nb_clusters = int(st.number_input("Number of clusters:", min_value=2, max_value=k_top, value=min(3, k_top), step=1)) if needs_k else 3
+        if n_rows > HIER_MAX_ROWS and any(m in apply_methods for m in ("AGNES", "DIANA")):
+            st.info(f"AGNES and DIANA need a table of all pairwise distances, so they run on a random sample of "
+                    f"{HIER_MAX_ROWS:,} rows. The other rows join the cluster of their nearest sampled row.")
+        X_pca = PCA(n_components=2).fit_transform(Xv) if Xv.shape[1] >= 2 else np.column_stack([Xv[:, 0], np.zeros(n_rows)])
         clusterings = {}
 
         if "KMeans" in apply_methods:
-            km = KMeans(n_clusters=nb_clusters, random_state=42, n_init=10)
-            clusterings['KMeans'] = km.fit_predict(X)
-            st.write("**KMeans** done ")
+            clusterings['KMeans'] = run_kmeans(Xv, nb_clusters)[0]
 
         if "AGNES" in apply_methods:
             st.subheader("AGNES")
-            method_agnes = 'single'
-            Z_agnes = linkage(X, method=method_agnes)
-            labels_agnes = fcluster(Z_agnes, nb_clusters, criterion='maxclust') - 1
-            clusterings['AGNES'] = labels_agnes
-            fig, ax = plt.subplots(figsize=(5, 3))
-            dendrogram(Z_agnes, truncate_mode='lastp', p=12, show_leaf_counts=True, ax=ax,
-                       color_threshold=Z_agnes[-nb_clusters, 2],
-                       above_threshold_color='#94a3b8',
-                       link_color_func=lambda k: ['#3182ce','#ed8936','#38a169','#e53e3e','#805ad5'][k % 5])
-            ax.set_title(f"AGNES Dendrogram ({method_agnes})", color='#0f172a', fontsize=10)
-            ax.axhline(y=Z_agnes[-nb_clusters, 2], color='#e53e3e', linestyle='--', alpha=0.8)
-            ax.set_facecolor('#f8fafc')
-            fig.patch.set_facecolor('#ffffff')
-            ax.tick_params(colors='#475569', labelsize=7)
-            ax.spines['bottom'].set_color('#cbd5e0')
-            ax.spines['top'].set_color('#cbd5e0')
-            ax.spines['right'].set_color('#cbd5e0')
-            ax.spines['left'].set_color('#cbd5e0')
-            ax.yaxis.label.set_color('#2b6cb0')
-            ax.xaxis.label.set_color('#2b6cb0')
-            plt.tight_layout()
-            st.pyplot(fig)
+            method_agnes = st.selectbox("Linkage", ["average", "complete", "single", "ward"], key="agnes_linkage",
+                                        help="How the distance between two groups is measured.")
+            Z_agnes, idx_agnes = run_agnes(Xv, method_agnes)
+            lab = fcluster(Z_agnes, nb_clusters, criterion='maxclust') - 1
+            clusterings['AGNES'] = _extend_labels(Xv, idx_agnes, lab)
+            draw_dendrogram(Z_agnes, nb_clusters, f"AGNES dendrogram ({method_agnes})")
 
         if "DIANA" in apply_methods:
             st.subheader("DIANA")
-            Z_diana = linkage(X, method='complete')
-            labels_diana = fcluster(Z_diana, nb_clusters, criterion='maxclust') - 1
-            clusterings['DIANA'] = labels_diana
-            fig, ax = plt.subplots(figsize=(5, 3))
-            dendrogram(Z_diana, truncate_mode='lastp', p=12, show_leaf_counts=True, ax=ax)
-            ax.set_title("DIANA Dendrogram", color='#0f172a', fontsize=10)
-            ax.axhline(y=Z_diana[-nb_clusters, 2], color='#e53e3e', linestyle='--', alpha=0.8)
-            ax.set_facecolor('#f8fafc')
-            fig.patch.set_facecolor('#ffffff')
-            ax.tick_params(colors='#475569', labelsize=7)
-            ax.spines['bottom'].set_color('#cbd5e0')
-            ax.spines['top'].set_color('#cbd5e0')
-            ax.spines['right'].set_color('#cbd5e0')
-            ax.spines['left'].set_color('#cbd5e0')
-            plt.tight_layout()
-            st.pyplot(fig)
+            lab, Z_diana, idx_diana = run_diana(Xv, nb_clusters)
+            clusterings['DIANA'] = _extend_labels(Xv, idx_diana, lab)
+            draw_dendrogram(Z_diana, nb_clusters, "DIANA dendrogram")
 
-        if "DBSCAN" in apply_methods:
-            st.subheader("DBSCAN")
-
-            st.markdown("#####  Recherche automatique des meilleurs paramètres")
-            db_col1, db_col2 = st.columns([1, 2])
-            with db_col1:
-                run_dbscan_search = st.button(" Lancer la recherche", key="dbscan_search")
-            with db_col2:
-                st.caption(
-                    "Effectue une grille de tests (eps × min_samples) et "
-                    "sélectionne les paramètres qui maximisent le score de silhouette."
-                )
-
-            default_eps = 0.5
-            default_ms  = 5
-
-            if run_dbscan_search:
-                with st.spinner("Recherche en cours sur la grille de paramètres…"):
-                    dbscan_search_result = find_best_dbscan_params(X.values)
-
-                default_eps = dbscan_search_result["best_eps"]
-                default_ms  = dbscan_search_result["best_min_samples"]
-
-                if dbscan_search_result["best_score"] > -1.0:
-                    best_dbscan = DBSCAN(eps=default_eps, min_samples=default_ms)
-                    best_dbscan_labels = best_dbscan.fit_predict(X.values)
-                    st.session_state["dbscan_labels"] = best_dbscan_labels
-                    st.success(
-                        f"Meilleurs paramètres trouvés — "
-                        f"eps = **{default_eps}** | min_samples = **{default_ms}** | "
-                        f"silhouette = **{dbscan_search_result['best_score']:.4f}** | "
-                        f"{dbscan_search_result['best_n_clusters']} cluster(s) | "
-                        f"bruit = {dbscan_search_result['best_noise_ratio']:.1%}"
-                    )
-                else:
-                    st.warning(
-                        "Aucune configuration valide trouvée (< 2 clusters ou > 50% de bruit). "
-                        "Ajustez manuellement les paramètres ci-dessous."
-                    )
-
-                if not dbscan_search_result["all_results"].empty:
-                    with st.expander("Voir tous les résultats valides (triés par silhouette)"):
-                        show_table(
-                            dbscan_search_result["all_results"]
-                            .rename(columns={
-                                "eps": "Epsilon (eps)",
-                                "min_samples": "Min samples",
-                                "n_clusters": "Clusters",
-                                "noise_ratio": "Ratio bruit",
-                                "silhouette": "Silhouette",
-                            })
-                        )
-
-                st.session_state["dbscan_eps"] = default_eps
-                st.session_state["dbscan_ms"]  = default_ms
-
-            if "dbscan_eps" in st.session_state: default_eps = st.session_state["dbscan_eps"]
-            if "dbscan_ms"  in st.session_state: default_ms  = st.session_state["dbscan_ms"]
-
-            st.markdown("##### Paramètres (ajustables manuellement)")
-            db_s1, db_s2 = st.columns(2)
-            with db_s1:
-                eps = st.slider(
-                    "DBSCAN eps",
-                    min_value=0.05, max_value=10.0,
-                    value=float(default_eps), step=0.05,
-                    key="dbscan_slider_eps",
-                    help="Rayon du voisinage. Petit → clusters denses et petits ; grand → clusters larges."
-                )
-            with db_s2:
-                min_samples = st.slider(
-                    "DBSCAN min_samples",
-                    min_value=2, max_value=30,
-                    value=int(default_ms), step=1,
-                    key="dbscan_slider_ms",
-                    help="Nombre minimal de points dans le voisinage pour être un point cœur."
-                )
-
-            if st.button("Appliquer DBSCAN", key="dbscan_apply"):
-                try:
-                    dbscan = DBSCAN(eps=eps, min_samples=min_samples)
-                    labels_dbscan = dbscan.fit_predict(X)
-                    st.session_state["dbscan_labels"] = labels_dbscan
-                    n_db  = len(set(labels_dbscan)) - (1 if -1 in labels_dbscan else 0)
-                    noise = int((labels_dbscan == -1).sum())
-                    st.write(
-                        f"**DBSCAN** done — **{n_db}** cluster(s) trouvé(s), "
-                        f"**{noise}** point(s) bruit"
-                    )
-                except Exception as e:
-                    st.error(f"DBSCAN erreur : {e}")
-
-            if "dbscan_labels" in st.session_state:
-                clusterings['DBSCAN'] = st.session_state["dbscan_labels"]
-
-        if "DENCLUE" in apply_methods:
-            st.subheader("DENCLUE")
-
-            st.markdown("#####  Recherche automatique des meilleurs paramètres")
-            auto_col1, auto_col2 = st.columns([1, 2])
-            with auto_col1:
-                run_search = st.button(" Lancer la recherche", key="denclue_search")
-            with auto_col2:
-                st.caption(
-                    "Effectue une grille de tests (h × ξ × min_density) et "
-                    "sélectionne les paramètres qui maximisent le score de silhouette."
-                )
-
-            default_h   = 0.5
-            default_xi  = 3.0
-            default_md  = 0.0
-
-            if run_search:
-                with st.spinner("Recherche en cours sur la grille de paramètres…"):
-                    search_result = find_best_denclue_params(X.values)
-
-                default_h  = search_result["best_h"]
-                default_xi = search_result["best_xi"]
-                default_md = search_result["best_min_density"]
-
-                best_denclue = DENCLUE(h=default_h, xi=default_xi, min_density=default_md)
-                best_denclue_labels = best_denclue.fit_predict(X.values)
-                st.session_state["denclue_labels"] = best_denclue_labels
-
-                st.success(
-                    f"Meilleurs paramètres trouvés — "
-                    f"h = **{default_h}** | ξ = **{default_xi}** | "
-                    f"min_density = **{default_md}** | "
-                    f"silhouette = **{search_result['best_score']:.4f}** | "
-                    f"{search_result['best_n_clusters']} cluster(s) | "
-                    f"bruit = {search_result['best_noise_ratio']:.1%}"
-                )
-
-                if not search_result["all_results"].empty:
-                    with st.expander("Voir tous les résultats valides (triés par silhouette)"):
-                        show_table(
-                            search_result["all_results"]
-                            .rename(columns={
-                                "h": "Bandwidth h",
-                                "xi": "Merge factor ξ",
-                                "min_density": "Min density",
-                                "n_clusters": "Clusters",
-                                "noise_ratio": "Ratio bruit",
-                                "silhouette": "Silhouette",
-                            })
-                        )
-
-                st.session_state["denclue_h"]  = default_h
-                st.session_state["denclue_xi"] = default_xi
-                st.session_state["denclue_md"] = default_md
-
-            if "denclue_h"  in st.session_state: default_h  = st.session_state["denclue_h"]
-            if "denclue_xi" in st.session_state: default_xi = st.session_state["denclue_xi"]
-            if "denclue_md" in st.session_state: default_md = st.session_state["denclue_md"]
-
-            st.markdown("##### Paramètres (ajustables manuellement)")
-            dc_c1, dc_c2 = st.columns(2)
-            with dc_c1:
-                denclue_h = st.slider(
-                    "Bandwidth h",
-                    min_value=0.05, max_value=5.0,
-                    value=float(default_h), step=0.05,
-                    key="denclue_slider_h",
-                    help="Largeur du noyau gaussien. "
-                         "Petit h → clusters fins et nombreux ; grand h → clusters larges."
-                )
-                denclue_xi = st.slider(
-                    "Merge factor ξ",
-                    min_value=0.5, max_value=10.0,
-                    value=float(default_xi), step=0.5,
-                    key="denclue_slider_xi",
-                    help="Deux attracteurs sont fusionnés si leur distance < ξ · h."
-                )
-            with dc_c2:
-                denclue_min_density = st.slider(
-                    "Min density",
-                    min_value=0.0, max_value=50.0,
-                    value=float(default_md), step=0.5,
-                    key="denclue_slider_md",
-                    help="Densité minimale à l'attracteur pour ne pas être classé comme bruit."
-                )
-
-            if st.button("Appliquer DENCLUE", key="denclue_apply"):
-                try:
-                    with st.spinner("DENCLUE : hill-climbing en cours…"):
-                        denclue_model = DENCLUE(
-                            h=denclue_h,
-                            xi=denclue_xi,
-                            min_density=denclue_min_density,
-                        )
-                        labels_denclue = denclue_model.fit_predict(X.values)
-                    st.session_state["denclue_labels"] = labels_denclue
-                    n_dc  = len(set(labels_denclue)) - (1 if -1 in labels_denclue else 0)
-                    noise = int((labels_denclue == -1).sum())
-                    st.write(
-                        f"**DENCLUE** done — **{n_dc}** cluster(s) trouvé(s), "
-                        f"**{noise}** point(s) bruit"
-                    )
-                except Exception as e:
-                    st.error(f"DENCLUE erreur : {e}")
-
-            if "denclue_labels" in st.session_state:
-                clusterings['DENCLUE'] = st.session_state["denclue_labels"]
+        if not clusterings:
+            st.info("Choose at least one clustering method.")
+            st.stop()
 
         #  Results in a 2-column grid 
         section_header('Cluster visualisations', 'Each partition projected on the first two principal components.', 9, None)
@@ -2693,8 +2529,8 @@ if df_normalized is not None and mode == "unsup":
                     show_table(pd.Series(labels).value_counts().rename_axis('Cluster').reset_index(name='Points'))
 
         #  Critères d'évaluation du clustering 
-        st.subheader("Critères d'évaluation du clustering")
-        metrics_df = build_metrics_table(X.values, clusterings)
+        st.subheader("Clustering metrics")
+        metrics_df = cached_metrics_table(Xv, clusterings)
         show_table(metrics_df)
 
         #  Graphiques comparatifs 
