@@ -82,8 +82,14 @@ def clean_categorical(s: pd.Series) -> pd.Series:
 
 
 def _signature(df: pd.DataFrame, target: str, name: str) -> str:
+    """Cheap fingerprint of the data. It runs on every Streamlit rerun, so hashing every cell of a large
+    table made the app feel frozen. The target column is hashed in full (a changed threshold or class
+    mapping must change the signature); the other columns are hashed on at most 2,000 evenly spaced rows."""
     try:
-        h = int(pd.util.hash_pandas_object(df, index=False).sum())
+        step = max(len(df) // 2000, 1)
+        h = int(pd.util.hash_pandas_object(df.iloc[::step], index=False).sum())
+        if target in df.columns:
+            h += int(pd.util.hash_pandas_object(df[target], index=False).sum())
     except Exception:
         h = 0
     raw = f"{name}|{df.shape}|{target}|{list(map(str, df.columns))}|{list(map(str, df.dtypes))}|{h}"
@@ -436,6 +442,25 @@ def _step_columns(df_in, pp, target):
     kept = [c for c, k in zip(feats, keep_flags) if k]
     dropped = [c for c, k in zip(feats, keep_flags) if not k]
     _chips([(f"{len(kept)} feature(s) kept", "ok"), (f"{len(dropped)} dropped", "warn" if dropped else "")])
+
+    # constant columns: one click to remove or keep them (keeps every other tick as it is now)
+    const_cols = [c for c, r in zip(feats, rows) if r["Unique"] <= 1 and r["Type"] != "Datetime"]
+    if const_cols:
+        n_const_dropped = sum(c in dropped for c in const_cols)
+        st.caption(f"{len(const_cols)} constant column(s): "
+                   + ", ".join(f"`{short_label(c, 24)}`" for c in const_cols[:6]) + ("…" if len(const_cols) > 6 else "")
+                   + ". They have a single value, so they carry no information.")
+        c1, c2, _sp = st.columns([2, 2, 4])
+        if c1.button(f"Remove constant columns ({len(const_cols)})", key="pp_rm_const", width="stretch",
+                     disabled=n_const_dropped == len(const_cols)):
+            rec["drop"] = [c for c in feats if c in dropped or c in const_cols]
+            pp["ver"] += 1
+            st.rerun()
+        if c2.button("Keep constant columns", key="pp_keep_const", width="stretch",
+                     disabled=n_const_dropped == 0):
+            rec["drop"] = [c for c in dropped if c not in const_cols]
+            pp["ver"] += 1
+            st.rerun()
 
     if _nav(pp, "columns"):
         bad_dates = [c for c in kept if column_kind(df_in[c]) == "datetime"]

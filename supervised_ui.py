@@ -115,16 +115,18 @@ def _setup(prep):
 
 
 # ───────────────────────────── hyperparameters ─────────────────────────────
+MLP_DEFAULTS = {"lr": 0.001, "epochs": 300, "alpha": 0.0001}       # fixed MLP training settings (hidden in the UI)
+
+
 def _hyperparams(k, task, prep, n_train):
     if k == "knn":
-        _d("knn_k", 5); _d("knn_metric", "Euclidean"); _d("knn_p", 3)
+        _d("knn_k", 5); _d("knn_metric", "Euclidean")
+        if st.session_state.get("knn_metric") not in ("Euclidean", "Manhattan"):
+            st.session_state["knn_metric"] = "Euclidean"          # a value left over from an older version
         a, b = st.columns(2)
         a.slider("Number of neighbours (k)", 1, 30, key="knn_k")
-        metric = b.selectbox("Distance metric", ["Euclidean", "Manhattan", "Minkowski", "Chebyshev", "Cosine"], key="knn_metric")
-        p = 2
-        if metric == "Minkowski":
-            p = st.slider("Minkowski power (p)", 1, 5, key="knn_p")
-        return {"k": st.session_state["knn_k"], "metric": metric, "p": p}
+        metric = b.selectbox("Distance metric", ["Euclidean", "Manhattan"], key="knn_metric")
+        return {"k": st.session_state["knn_k"], "metric": metric, "p": 2}
 
     if k == "nb":
         _d("nb_variant", "Gaussian"); _d("nb_vs", 1e-9); _d("nb_alpha", 1.0); _d("nb_bin", 0.0)
@@ -146,76 +148,96 @@ def _hyperparams(k, task, prep, n_train):
         return {"max_depth": st.session_state["c45_depth"]}
 
     if k == "cart":
-        crits = ["Gini", "Entropy", "Log loss"] if task == "Classification" else ["Squared error", "Absolute error"]
+        crits = ["Gini", "Entropy"] if task == "Classification" else ["Squared error", "Absolute error"]
         if st.session_state.get("cart_crit") not in crits:
             st.session_state["cart_crit"] = crits[0]
         _d("cart_unl", False); _d("cart_depth", 6); _d("cart_split_n", 2)
         _d("cart_leaf", 1); _d("cart_ccp", 0.0)
         a, c = st.columns(2)
-        a.selectbox("Split criterion", crits, key="cart_crit")
-        unl = c.checkbox("Unlimited depth", key="cart_unl")
+        a.selectbox("Split criterion", crits, key="cart_crit",
+                    help=("Gini: how mixed a group is (chance that two random rows have different classes). "
+                          "Entropy: how disordered a group is, in bits. Both usually give very similar trees."
+                          if task == "Classification" else
+                          "How the error of a group is measured when choosing a split."))
+        unl = c.checkbox("Unlimited depth", key="cart_unl",
+                         help="The tree keeps splitting until it can't. It fits the training data perfectly but usually overfits.")
         d, e, f, g = st.columns(4)
-        d.slider("Max depth", 1, 30, disabled=unl, key="cart_depth")
-        e.slider("Min samples to split", 2, 50, key="cart_split_n")
-        f.slider("Min samples per leaf", 1, 50, key="cart_leaf")
-        g.slider("Pruning strength", 0.0, 0.1, step=0.005, key="cart_ccp")
+        d.slider("Max depth", 1, 30, disabled=unl, key="cart_depth",
+                 help="Maximum number of questions in a row from the top of the tree to a leaf.")
+        e.slider("Min samples to split", 2, 50, key="cart_split_n",
+                 help="A group with fewer rows than this is not split any further.")
+        f.slider("Min samples per leaf", 1, 50, key="cart_leaf",
+                 help="Every final group (leaf) must keep at least this many rows.")
+        g.slider("Pruning strength", 0.0, 0.1, step=0.005, key="cart_ccp",
+                 help="0 = no pruning. Higher values cut branches that add little accuracy.")
+        with st.expander("What do these settings mean?", expanded=False):
+            st.markdown(
+                "- **Split criterion**: how the tree picks the best question at each step. "
+                + ("**Gini** and **Entropy** both measure how mixed the classes are in a group; the best split makes "
+                   "the two new groups as pure as possible. They almost always give similar results."
+                   if task == "Classification" else
+                   "**Squared error** and **Absolute error** measure how far the rows of a group are from its "
+                   "average (or median); the best split reduces that error the most.")
+                + "\n- **Max depth**: how many questions the tree can ask in a row. Small = simple tree that may "
+                  "miss patterns. Large = detailed tree that can memorise the training data (overfitting)."
+                  "\n- **Min samples to split**: a group needs at least this many rows to be divided again. "
+                  "Higher = fewer splits = simpler tree."
+                  "\n- **Min samples per leaf**: the smallest allowed size of a final group. With 1, a leaf can hold a "
+                  "single row (often noise). Higher values make predictions more stable."
+                  "\n- **Pruning strength**: after the tree is built, branches that improve the score by less than this "
+                  "amount are removed. 0 keeps everything."
+                  "\n\nTo reduce overfitting: lower the max depth, raise the two *min samples* settings or raise the pruning "
+                  "strength. If the test score is low and the training score is also low, do the opposite.")
         ss = st.session_state
         return {"criterion": ss["cart_crit"], "unlimited": unl,
                 "max_depth": ss["cart_depth"], "min_split": ss["cart_split_n"], "min_leaf": ss["cart_leaf"],
                 "ccp_alpha": ss["cart_ccp"]}
 
     if k == "reg":
-        numeric = [c for c in prep.features if prep.kinds[c] == "numeric"]
         _d("reg_kind", sm.REG_KINDS[0])
         kind = st.selectbox("Type", sm.REG_KINDS, key="reg_kind",
-                            help="Multiple: uses all the features. Simple: uses one feature only.")
+                            help="Multiple: uses all the features. Simple: combines all the features into one "
+                                 "component (PC1) and uses only that.")
         feature = None
         if kind == "Simple linear regression":
-            if not numeric:
-                st.warning("Simple regression needs a numeric feature and none is available. Using all features instead.")
-                return {"kind": sm.REG_KINDS[0], "feature": None}
-            feat_opts = numeric + [sm.PCA_FEATURE]
-            if st.session_state.get("reg_feat") not in feat_opts:
-                st.session_state["reg_feat"] = numeric[0]
-            feature = st.selectbox("Feature", feat_opts, key="reg_feat",
-                                   format_func=lambda c: c if c == sm.PCA_FEATURE else short_label(c, 40))
-            if feature == sm.PCA_FEATURE:
-                st.caption(f"Reduces the {len(prep.features)} selected feature(s) to one principal component (PC1), "
-                           "then fits y = b₀ + b₁·PC1. PCA is learned on the training rows only.")
-            else:
-                st.caption("Fits a line: y = b₀ + b₁·x, using this feature only.")
+            feature = sm.PCA_FEATURE                      # simple regression always works on PC1
+            st.caption(f"Reduces the {len(prep.features)} selected feature(s) to one principal component (PC1), "
+                       "then fits y = b₀ + b₁·PC1. PCA is learned on the training rows only.")
         else:
             st.caption("Uses every feature: y = b₀ + b₁·x₁ + b₂·x₂ + …")
         return {"kind": kind, "feature": feature}
 
     if k == "mlp":
-        _d("mlp_layers", 2); _d("mlp_act", "ReLU"); _d("mlp_solver", "Adam"); _d("mlp_lr", 0.001)
-        _d("mlp_epochs", 300); _d("mlp_alpha", 0.0001); _d("mlp_early", n_train >= 1000)
-        a, b, c = st.columns(3)
-        n_layers = a.slider("Hidden layers", 1, 5, key="mlp_layers")
-        b.selectbox("Activation", list(sm.MLP_ACT), key="mlp_act")
-        solver = c.selectbox("Solver", list(sm.MLP_SOLVER), key="mlp_solver")
+        _d("mlp_layers", 2)
+        n_layers = st.slider("Hidden layers", 1, 5, key="mlp_layers")
         st.markdown("**Neurons per layer**")
         ncols = st.columns(n_layers)
         hidden = []
         for i in range(n_layers):
             _d(f"mlp_n{i}", 64 if i == 0 else 32)
             hidden.append(ncols[i].number_input(f"Layer {i + 1}", 1, 512, key=f"mlp_n{i}"))
-        d, e, g = st.columns(3)
-        d.select_slider("Learning rate", options=sm.LR_GRID, key="mlp_lr", disabled=solver == "L-BFGS",
-                        format_func=lambda v: f"{v:g}")
-        e.slider("Max epochs", 50, 1000, step=50, key="mlp_epochs")
-        g.select_slider("L2 penalty (alpha)", options=[0.0, 0.00001, 0.0001, 0.001, 0.01], key="mlp_alpha",
-                        format_func=lambda v: f"{v:g}")
-        st.checkbox("Early stopping (hold out 10% of the training rows)", key="mlp_early", disabled=solver == "L-BFGS",
-                    help="Useful on large datasets. On small ones the 10% hold-out is tiny and stops training too early.")
+        st.caption(f"Training uses the default settings: ReLU activation, Adam solver, learning rate {MLP_DEFAULTS['lr']:g}, "
+                   f"up to {MLP_DEFAULTS['epochs']} epochs, L2 penalty {MLP_DEFAULTS['alpha']:g}.")
+        with st.expander("What are these default settings?", expanded=False):
+            st.markdown(
+                "- **Activation (ReLU)**: the function each neuron applies to its result. ReLU keeps positive values and "
+                "turns negative ones into 0. It is fast and works well in most cases.\n"
+                "- **Solver (Adam)**: the method that adjusts the weights during training. Adam adapts its step size by itself, "
+                "so it needs little tuning.\n"
+                "- **Learning rate**: the size of each adjustment step. Too small = very slow learning. "
+                "Too large = the error jumps around and never settles.\n"
+                "- **Max epochs**: how many times the network goes through the whole training set. "
+                "Training stops earlier if the error stops improving.\n"
+                "- **L2 penalty (alpha)**: a small cost on large weights that keeps the network simple and reduces overfitting. "
+                "0 = no penalty.")
         n_out = prep.data[prep.target].nunique() if task == "Classification" else 1
         if task == "Classification" and n_out == 2:
             n_out = 1
         st.markdown(_mlp_svg(_n_inputs(prep), hidden, n_out), unsafe_allow_html=True)
         ss = st.session_state
-        return {"hidden": hidden, "activation": ss["mlp_act"], "solver": solver, "lr": ss["mlp_lr"],
-                "epochs": ss["mlp_epochs"], "batch": "auto", "alpha": ss["mlp_alpha"], "early": ss["mlp_early"]}
+        return {"hidden": hidden, "activation": "ReLU", "solver": "Adam", "lr": MLP_DEFAULTS["lr"],
+                "epochs": MLP_DEFAULTS["epochs"], "batch": "auto", "alpha": MLP_DEFAULTS["alpha"],
+                "early": n_train >= 1000}
 
 
 TUNE_HELP = {
@@ -228,7 +250,7 @@ TUNE_HELP = {
     "cart": "Same idea as C4.5, with both split criteria side by side.",
     "reg": "Regularisation shrinks the coefficients. Too little leads to overfitting. Too much pushes every coefficient "
            "to zero and the model underfits.",
-    "mlp": "Network size and learning rate matter most. This trains several small networks, "
+    "mlp": "The number of neurons per layer matters most. This trains several small networks, "
            "so it can take a while.",
 }
 

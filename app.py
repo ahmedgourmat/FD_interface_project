@@ -1696,6 +1696,25 @@ def quality_flags(data):
     return const, id_like, mostly_empty
 
 
+def fast_corr(data):
+    """Pairwise-complete Pearson correlation, same result as DataFrame.corr() but vectorised (pandas is very slow with NaNs on wide data)."""
+    x = data.to_numpy(dtype=float)
+    with np.errstate(all="ignore"):
+        x = x - np.nanmean(x, axis=0)            # centre columns for numerical stability
+        ok = np.isfinite(x)
+        f = ok.astype(float)
+        x0 = np.where(ok, x, 0.0)
+        n = f.T @ f
+        sx = x0.T @ f
+        sxx = (x0 ** 2).T @ f
+        cov = x0.T @ x0 - sx * sx.T / n
+        var = sxx - sx ** 2 / n
+        corr = cov / np.sqrt(var * var.T)
+    corr = np.clip(corr, -1, 1)
+    np.fill_diagonal(corr, np.where(np.isfinite(np.diag(corr)), 1.0, np.nan))
+    return pd.DataFrame(corr, index=data.columns, columns=data.columns)
+
+
 def numeric_profile(data, cols):
     rows = {}
     for c in cols:
@@ -1751,338 +1770,349 @@ if df is not None:
                           on_click=lambda: st.session_state.__setitem__("zero_cols", _likely))
 
     glance_tab, *eda_tabs = pill_tabs(["At a glance", "Preview", "Quality", "Numeric", "Categorical", "Relationships", "Column explorer"], "eda_tabs")
+    _eda_sel = st.session_state.get("eda_tabs_sel", "At a glance")
 
     # ─────────────────────────── At a glance ───────────────────────────
-    with glance_tab:
-        all_cols = list(df.columns)
-        per_page, page = 24, 0
-        if len(all_cols) > per_page:
-            n_pages = int(np.ceil(len(all_cols) / per_page))
-            page = st.select_slider("Columns shown", options=list(range(1, n_pages + 1)), key="glance_page",
-                                    format_func=lambda p: f"{(p - 1) * per_page + 1}–{min(p * per_page, len(all_cols))} of {len(all_cols)}") - 1
-        show_cols = all_cols[page * per_page:(page + 1) * per_page]
-        _tgt = st.session_state.get("tgt_col_sel")
-        fig, axes = small_multiples(len(show_cols), 4, 3.0, 2.1)
-        for ax, col in zip(axes, show_cols):
-            s = df[col]
-            d = s.dropna()
-            style_ax(ax, short_label(col, 20) + ("  (target)" if col == _tgt else ""), 8.5)
-            if col == _tgt:
-                ax.title.set_color("#c05621")
-            if d.empty:
-                ax.text(.5, .5, "all missing", ha="center", va="center", transform=ax.transAxes, color="#94a3b8", fontsize=8)
-            elif is_plain_numeric(s):
-                ax.hist(d, bins=min(20, max(6, int(np.sqrt(len(d))))), color="#4299e1", edgecolor="white", linewidth=.4)
-            else:
-                vc = d.astype("string").value_counts().head(5)[::-1]
-                ax.barh([short_label(v, 12) for v in vc.index], vc.values, color="#38a169", height=.65)
-                ax.set_xlim(0, vc.max() * 1.3)
-                for yy_, v in enumerate(vc.values):
-                    ax.text(v, yy_, f" {v:,}", va="center", fontsize=7, color="#475569")
-            ax.tick_params(labelsize=7)
-            if s.isna().any():
-                ax.text(.99, 1.02, f"{s.isna().mean():.0%} missing", transform=ax.transAxes, ha="right", va="bottom", fontsize=7, color="#c05621")
-        fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-        st.caption("Blue bars are numeric columns and green bars are categorical (top 5 values). Orange text shows missing values, and an orange title marks the target.")
+    if _eda_sel == "At a glance":      # only the chosen tab is computed
+        with glance_tab:
+            all_cols = list(df.columns)
+            per_page, page = 24, 0
+            if len(all_cols) > per_page:
+                n_pages = int(np.ceil(len(all_cols) / per_page))
+                page = st.select_slider("Columns shown", options=list(range(1, n_pages + 1)), key="glance_page",
+                                        format_func=lambda p: f"{(p - 1) * per_page + 1}–{min(p * per_page, len(all_cols))} of {len(all_cols)}") - 1
+            show_cols = all_cols[page * per_page:(page + 1) * per_page]
+            _tgt = st.session_state.get("tgt_col_sel")
+            fig, axes = small_multiples(len(show_cols), 4, 3.0, 2.1)
+            for ax, col in zip(axes, show_cols):
+                s = df[col]
+                d = s.dropna()
+                style_ax(ax, short_label(col, 20) + ("  (target)" if col == _tgt else ""), 8.5)
+                if col == _tgt:
+                    ax.title.set_color("#c05621")
+                if d.empty:
+                    ax.text(.5, .5, "all missing", ha="center", va="center", transform=ax.transAxes, color="#94a3b8", fontsize=8)
+                elif is_plain_numeric(s):
+                    ax.hist(d, bins=min(20, max(6, int(np.sqrt(len(d))))), color="#4299e1", edgecolor="white", linewidth=.4)
+                else:
+                    vc = d.astype("string").value_counts().head(5)[::-1]
+                    ax.barh([short_label(v, 12) for v in vc.index], vc.values, color="#38a169", height=.65)
+                    ax.set_xlim(0, vc.max() * 1.3)
+                    for yy_, v in enumerate(vc.values):
+                        ax.text(v, yy_, f" {v:,}", va="center", fontsize=7, color="#475569")
+                ax.tick_params(labelsize=7)
+                if s.isna().any():
+                    ax.text(.99, 1.02, f"{s.isna().mean():.0%} missing", transform=ax.transAxes, ha="right", va="bottom", fontsize=7, color="#c05621")
+            fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+            st.caption("Blue bars are numeric columns and green bars are categorical (top 5 values). Orange text shows missing values, and an orange title marks the target.")
 
 
     # ───────────────────────────── Preview ─────────────────────────────
-    with eda_tabs[0]:
-        prev_cols = list(df.columns)
-        if len(prev_cols) > 10:
-            prev_cols = st.multiselect("Columns to show", list(df.columns), default=list(df.columns[:10]),
-                                       key="eda_prev_cols", format_func=lambda c: short_label(c, 30))
-        if prev_cols:
-            view = df[prev_cols]
-            show_table(pd.concat([view.head(5), view.tail(5)]) if len(view) > 10 else view)
-            if len(view) > 10:
-                st.caption("First 5 and last 5 rows.")
-        else:
-            st.info("Pick at least one column to preview.")
+    if _eda_sel == "Preview":      # only the chosen tab is computed
+        with eda_tabs[0]:
+            prev_cols = list(df.columns)
+            if len(prev_cols) > 10:
+                prev_cols = st.multiselect("Columns to show", list(df.columns), default=list(df.columns[:10]),
+                                           key="eda_prev_cols", format_func=lambda c: short_label(c, 30))
+            if prev_cols:
+                view = df[prev_cols]
+                show_table(pd.concat([view.head(5), view.tail(5)]) if len(view) > 10 else view)
+                if len(view) > 10:
+                    st.caption("First 5 and last 5 rows.")
+            else:
+                st.info("Pick at least one column to preview.")
 
     # ───────────────────────────── Quality ─────────────────────────────
-    with eda_tabs[1]:
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Missing cells", f"{_n_miss:,}")
-        k2.metric("Complete rows", f"{(~df.isna().any(axis=1)).mean():.1%}")
-        k3.metric("Duplicate rows", f"{_n_dup:,}")
-        k4.metric("Memory", f"{df.memory_usage(deep=True).sum()/1024:.1f} KB")
+    if _eda_sel == "Quality":      # only the chosen tab is computed
+        with eda_tabs[1]:
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Missing cells", f"{_n_miss:,}")
+            k2.metric("Complete rows", f"{(~df.isna().any(axis=1)).mean():.1%}")
+            k3.metric("Duplicate rows", f"{_n_dup:,}")
+            k4.metric("Memory", f"{df.memory_usage(deep=True).sum()/1024:.1f} KB")
 
-        q1, q2, q3 = st.columns([1.3, 1, 1])
-        with q1:
-            panel_title("Missing values by column")
-            miss = df.isna().mean().mul(100)
-            miss = miss[miss > 0].sort_values(ascending=False)
-            if miss.empty:
-                st.success("No missing values.")
-            else:
-                top = miss.head(12)[::-1]
-                fig, ax = plt.subplots(figsize=(4.6, max(2.2, 0.32 * len(top) + 0.9)))
-                _lm = label_map(top.index, 22)
-                ax.barh([_lm[str(c)] for c in top.index], top.values, color=_ORANGE, height=0.65)
-                for yy_, v in enumerate(top.values):
-                    ax.text(v, yy_, f" {v:.1f}%", va="center", fontsize=7, color="#475569")
-                ax.set_xlim(0, max(top.max() * 1.25, 5))
-                ax.set_xlabel("% of rows missing", fontsize=8)
-                style_ax(ax)
+            q1, q2, q3 = st.columns([1.3, 1, 1])
+            with q1:
+                panel_title("Missing values by column")
+                miss = df.isna().mean().mul(100)
+                miss = miss[miss > 0].sort_values(ascending=False)
+                if miss.empty:
+                    st.success("No missing values.")
+                else:
+                    top = miss.head(12)[::-1]
+                    fig, ax = plt.subplots(figsize=(4.6, max(2.2, 0.32 * len(top) + 0.9)))
+                    _lm = label_map(top.index, 22)
+                    ax.barh([_lm[str(c)] for c in top.index], top.values, color=_ORANGE, height=0.65)
+                    for yy_, v in enumerate(top.values):
+                        ax.text(v, yy_, f" {v:.1f}%", va="center", fontsize=7, color="#475569")
+                    ax.set_xlim(0, max(top.max() * 1.25, 5))
+                    ax.set_xlabel("% of rows missing", fontsize=8)
+                    style_ax(ax)
+                    fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+                    if len(miss) > 12:
+                        st.caption(f"+{len(miss) - 12} more columns with missing values.")
+            with q2:
+                panel_title("Column types")
+                dtcols = [c for c in catcols if pd.api.types.is_datetime64_any_dtype(df[c])]
+                kinds = {"Numeric": len(numcols), "Categorical": len(catcols) - len(dtcols), "Date/time": len(dtcols)}
+                kinds = {k: v for k, v in kinds.items() if v}
+                fig, ax = plt.subplots(figsize=(3.4, 3.0))
+                ax.pie(list(kinds.values()), labels=[f"{k} ({v})" for k, v in kinds.items()],
+                       colors=["#3182ce", "#ed8936", "#38a169"][:len(kinds)], startangle=90, counterclock=False,
+                       wedgeprops=dict(width=0.42, edgecolor="white", linewidth=2), textprops=dict(fontsize=8, color="#334155"))
+                ax.text(0, 0, f"{df.shape[1]}\ncolumns", ha="center", va="center", fontsize=9, fontweight="bold", color="#0f172a")
                 fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-                if len(miss) > 12:
-                    st.caption(f"+{len(miss) - 12} more columns with missing values.")
-        with q2:
-            panel_title("Column types")
-            dtcols = [c for c in catcols if pd.api.types.is_datetime64_any_dtype(df[c])]
-            kinds = {"Numeric": len(numcols), "Categorical": len(catcols) - len(dtcols), "Date/time": len(dtcols)}
-            kinds = {k: v for k, v in kinds.items() if v}
-            fig, ax = plt.subplots(figsize=(3.4, 3.0))
-            ax.pie(list(kinds.values()), labels=[f"{k} ({v})" for k, v in kinds.items()],
-                   colors=["#3182ce", "#ed8936", "#38a169"][:len(kinds)], startangle=90, counterclock=False,
-                   wedgeprops=dict(width=0.42, edgecolor="white", linewidth=2), textprops=dict(fontsize=8, color="#334155"))
-            ax.text(0, 0, f"{df.shape[1]}\ncolumns", ha="center", va="center", fontsize=9, fontweight="bold", color="#0f172a")
-            fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-        with q3:
-            panel_title("Things to check")
-            const, id_like, mostly_empty = quality_flags(df)
-            def _names(cols):
-                shown = ", ".join(f"`{short_label(c, 18)}`" for c in cols[:4])
-                return shown + (f" +{len(cols) - 4} more" if len(cols) > 4 else "")
-            if _n_dup:
-                st.markdown(f"- **{_n_dup:,} duplicate rows**")
-            if const:
-                st.markdown(f"- **Constant** (no information): {_names(const)}")
-            if id_like:
-                st.markdown(f"- **ID-like** (almost all unique): {_names(id_like)}")
-            if mostly_empty:
-                st.markdown(f"- **>30% missing**: {_names(mostly_empty)}")
-            if not (_n_dup or const or id_like or mostly_empty):
-                st.success("No issues found.")
+            with q3:
+                panel_title("Things to check")
+                const, id_like, mostly_empty = quality_flags(df)
+                def _names(cols):
+                    shown = ", ".join(f"`{short_label(c, 18)}`" for c in cols[:4])
+                    return shown + (f" +{len(cols) - 4} more" if len(cols) > 4 else "")
+                if _n_dup:
+                    st.markdown(f"- **{_n_dup:,} duplicate rows**")
+                if const:
+                    st.markdown(f"- **Constant** (no information): {_names(const)}")
+                if id_like:
+                    st.markdown(f"- **ID-like** (almost all unique): {_names(id_like)}")
+                if mostly_empty:
+                    st.markdown(f"- **>30% missing**: {_names(mostly_empty)}")
+                if not (_n_dup or const or id_like or mostly_empty):
+                    st.success("No issues found.")
 
-        with st.expander("Per-column quality table", expanded=False):
-            show_table(column_health(df))
-        if _n_miss:
-            with st.expander("Missing-value map (orange = missing)", expanded=False):
-                miss_mat = df.isna()
-                if len(miss_mat) > 500:
-                    miss_mat = miss_mat.iloc[np.linspace(0, len(miss_mat) - 1, 500).astype(int)]
-                fig, ax = plt.subplots(figsize=(max(7, min(14, len(df.columns) * .45)), 3.6))
-                sns.heatmap(miss_mat, yticklabels=False, cbar=False, cmap=_MISS_CMAP, ax=ax, linewidths=0)
-                _lm = label_map(miss_mat.columns, 16)
-                ax.set_xticklabels([_lm[str(c)] for c in miss_mat.columns], rotation=45, ha="right", fontsize=7)
-                ax.set_ylabel("rows (sampled)", fontsize=8)
-                fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+            with st.expander("Per-column quality table", expanded=False):
+                show_table(column_health(df))
+            if _n_miss:
+                with st.expander("Missing-value map (orange = missing)", expanded=False):
+                    miss_mat = df.isna()
+                    if len(miss_mat) > 500:
+                        miss_mat = miss_mat.iloc[np.linspace(0, len(miss_mat) - 1, 500).astype(int)]
+                    fig, ax = plt.subplots(figsize=(max(7, min(14, len(df.columns) * .45)), 3.6))
+                    sns.heatmap(miss_mat, xticklabels=False, yticklabels=False, cbar=False, cmap=_MISS_CMAP, ax=ax, linewidths=0)
+                    _cols = list(miss_mat.columns)
+                    _lm = label_map(_cols, 16)
+                    _pos = np.arange(0, len(_cols), max(1, len(_cols) // 40))  # thin labels when there are many columns
+                    ax.set_xticks(_pos + 0.5)
+                    ax.set_xticklabels([_lm.get(str(_cols[i]), str(_cols[i])) for i in _pos], rotation=45, ha="right", fontsize=7)
+                    ax.set_ylabel("rows (sampled)", fontsize=8)
+                    fig.tight_layout(); st.pyplot(fig); plt.close(fig)
 
     # ───────────────────────────── Numeric ─────────────────────────────
-    with eda_tabs[2]:
-        if not numcols:
-            st.info("No numeric columns.")
-        else:
-            n1, n2 = st.columns([3, 1.2])
-            chosen = n1.multiselect("Columns to plot", numcols, default=numcols[:9], key="eda_num",
-                                    format_func=lambda c: short_label(c, 32))
-            view = n2.radio("Chart", ["Histogram", "Boxplot"], horizontal=True, key="eda_num_view")
-            if len(chosen) > 24:
-                st.caption("Showing the first 24 selected columns.")
-                chosen = chosen[:24]
-            if chosen:
-                fig, axes = small_multiples(len(chosen), 3, 3.5, 2.3)
-                for ax, col in zip(axes, chosen):
-                    s = df[col].dropna()
-                    style_ax(ax, short_label(col, 30))
-                    if s.empty:
-                        ax.text(.5, .5, "no data", ha="center", va="center", transform=ax.transAxes, color="#94a3b8")
-                        continue
-                    if view == "Histogram":
-                        ax.hist(s, bins=min(30, max(8, int(np.sqrt(len(s))))), color="#4299e1", edgecolor="white", linewidth=.5)
-                        ax.axvline(s.median(), color=_ORANGE, ls="--", lw=1.4)
-                        ax.text(.98, .95, f"median {s.median():.3g}", transform=ax.transAxes, ha="right", va="top", fontsize=8, color="#c05621")
-                    else:
-                        hbox(ax, s, patch_artist=True, widths=.5,
-                                   boxprops=dict(facecolor="#bfdbfe", color="#2b6cb0"), medianprops=dict(color=_ORANGE, linewidth=2),
-                                   whiskerprops=dict(color="#2b6cb0"), capprops=dict(color="#2b6cb0"),
-                                   flierprops=dict(marker="o", markersize=3, markerfacecolor=_ORANGE, markeredgecolor="none", alpha=.6))
-                        ax.set_yticks([]); ax.grid(axis="y", visible=False)
-                fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+    if _eda_sel == "Numeric":      # only the chosen tab is computed
+        with eda_tabs[2]:
+            if not numcols:
+                st.info("No numeric columns.")
             else:
-                st.info("Select at least one column.")
-            with st.expander("Numeric summary (five-number summary, skew and outliers)", expanded=True):
-                show_table(numeric_profile(df, numcols))
-                st.caption("Outliers follow the 1.5 × IQR rule. A column is flagged as skewed when |skew| is above 1.")
+                n1, n2 = st.columns([3, 1.2])
+                chosen = n1.multiselect("Columns to plot", numcols, default=numcols[:9], key="eda_num",
+                                        format_func=lambda c: short_label(c, 32))
+                view = n2.radio("Chart", ["Histogram", "Boxplot"], horizontal=True, key="eda_num_view")
+                if len(chosen) > 24:
+                    st.caption("Showing the first 24 selected columns.")
+                    chosen = chosen[:24]
+                if chosen:
+                    fig, axes = small_multiples(len(chosen), 3, 3.5, 2.3)
+                    for ax, col in zip(axes, chosen):
+                        s = df[col].dropna()
+                        style_ax(ax, short_label(col, 30))
+                        if s.empty:
+                            ax.text(.5, .5, "no data", ha="center", va="center", transform=ax.transAxes, color="#94a3b8")
+                            continue
+                        if view == "Histogram":
+                            ax.hist(s, bins=min(30, max(8, int(np.sqrt(len(s))))), color="#4299e1", edgecolor="white", linewidth=.5)
+                            ax.axvline(s.median(), color=_ORANGE, ls="--", lw=1.4)
+                            ax.text(.98, .95, f"median {s.median():.3g}", transform=ax.transAxes, ha="right", va="top", fontsize=8, color="#c05621")
+                        else:
+                            hbox(ax, s, patch_artist=True, widths=.5,
+                                       boxprops=dict(facecolor="#bfdbfe", color="#2b6cb0"), medianprops=dict(color=_ORANGE, linewidth=2),
+                                       whiskerprops=dict(color="#2b6cb0"), capprops=dict(color="#2b6cb0"),
+                                       flierprops=dict(marker="o", markersize=3, markerfacecolor=_ORANGE, markeredgecolor="none", alpha=.6))
+                            ax.set_yticks([]); ax.grid(axis="y", visible=False)
+                    fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+                else:
+                    st.info("Select at least one column.")
+                with st.expander("Numeric summary (five-number summary, skew and outliers)", expanded=True):
+                    show_table(numeric_profile(df, numcols))
+                    st.caption("Outliers follow the 1.5 × IQR rule. A column is flagged as skewed when |skew| is above 1.")
 
     # ──────────────────────────── Categorical ────────────────────────────
-    with eda_tabs[3]:
-        if not catcols:
-            st.info("No categorical columns.")
-        else:
-            chosen = st.multiselect("Columns to plot", catcols, default=catcols[:6], key="eda_cat",
-                                    format_func=lambda c: short_label(c, 32))
-            if len(chosen) > 12:
-                st.caption("Showing the first 12 selected columns.")
-                chosen = chosen[:12]
-            if chosen:
-                fig, axes = small_multiples(len(chosen), 2, 4.9, 2.8)
-                for ax, col in zip(axes, chosen):
-                    vc = df[col].astype("string").fillna("(Missing)").value_counts()
-                    top = vc.head(8)[::-1]
-                    ax.barh([short_label(v, 22) for v in top.index], top.values, height=.65,
-                            color=[_ORANGE if v == "(Missing)" else "#4299e1" for v in top.index])
-                    for yy_, v in enumerate(top.values):
-                        ax.text(v, yy_, f" {v:,} · {v / max(len(df), 1):.0%}", va="center", fontsize=8, color="#475569")
-                    ax.set_xlim(0, top.max() * 1.4)
-                    style_ax(ax, f"{short_label(col, 28)}  ·  {len(vc)} values")
-                    if len(vc) > 8:
-                        ax.set_xlabel(f"top 8 of {len(vc)} values", fontsize=7)
-                fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-            with st.expander("Categorical summary", expanded=True):
-                rows = {}
-                for c in catcols:
-                    vc = df[c].value_counts(dropna=True)
-                    rows[c] = {"Unique": int(df[c].nunique(dropna=True)), "Most common": short_label(vc.index[0], 30) if len(vc) else "—",
-                               "Top share %": round(vc.iloc[0] / vc.sum() * 100, 1) if len(vc) else np.nan,
-                               "Missing": int(df[c].isna().sum())}
-                show_table(pd.DataFrame.from_dict(rows, orient="index"))
+    if _eda_sel == "Categorical":      # only the chosen tab is computed
+        with eda_tabs[3]:
+            if not catcols:
+                st.info("No categorical columns.")
+            else:
+                chosen = st.multiselect("Columns to plot", catcols, default=catcols[:6], key="eda_cat",
+                                        format_func=lambda c: short_label(c, 32))
+                if len(chosen) > 12:
+                    st.caption("Showing the first 12 selected columns.")
+                    chosen = chosen[:12]
+                if chosen:
+                    fig, axes = small_multiples(len(chosen), 2, 4.9, 2.8)
+                    for ax, col in zip(axes, chosen):
+                        vc = df[col].astype("string").fillna("(Missing)").value_counts()
+                        top = vc.head(8)[::-1]
+                        ax.barh([short_label(v, 22) for v in top.index], top.values, height=.65,
+                                color=[_ORANGE if v == "(Missing)" else "#4299e1" for v in top.index])
+                        for yy_, v in enumerate(top.values):
+                            ax.text(v, yy_, f" {v:,} · {v / max(len(df), 1):.0%}", va="center", fontsize=8, color="#475569")
+                        ax.set_xlim(0, top.max() * 1.4)
+                        style_ax(ax, f"{short_label(col, 28)}  ·  {len(vc)} values")
+                        if len(vc) > 8:
+                            ax.set_xlabel(f"top 8 of {len(vc)} values", fontsize=7)
+                    fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+                with st.expander("Categorical summary", expanded=True):
+                    rows = {}
+                    for c in catcols:
+                        vc = df[c].value_counts(dropna=True)
+                        rows[c] = {"Unique": int(df[c].nunique(dropna=True)), "Most common": short_label(vc.index[0], 30) if len(vc) else "—",
+                                   "Top share %": round(vc.iloc[0] / vc.sum() * 100, 1) if len(vc) else np.nan,
+                                   "Missing": int(df[c].isna().sum())}
+                    show_table(pd.DataFrame.from_dict(rows, orient="index"))
 
     # ──────────────────────────── Relationships ────────────────────────────
-    with eda_tabs[4]:
-        if len(numcols) < 2:
-            st.info("Relationships need at least two numeric columns.")
-        else:
-            corr = df[numcols].corr()
-            r1, r2 = st.columns([1.3, 1])
-            with r1:
-                panel_title("Correlation matrix")
-                sub = corr
-                if len(numcols) > 20:
-                    keep = corr.abs().mean().sort_values(ascending=False).head(20).index
-                    sub = corr.loc[keep, keep]
-                    st.caption("Showing the 20 most correlated columns.")
-                side = max(4.0, min(6.5, len(sub) * .42))
-                fig, ax = plt.subplots(figsize=(side * 1.15, side))
-                sns.heatmap(sub, mask=np.triu(np.ones(sub.shape, dtype=bool), k=1), cmap=_DIV_CMAP, vmin=-1, vmax=1, center=0,
-                            annot=len(sub) <= 10, fmt=".2f", annot_kws=dict(size=7), linewidths=.6, linecolor="white",
-                            cbar_kws=dict(shrink=.8), ax=ax)
-                _lm = label_map(sub.columns, 14)
-                ax.set_xticklabels([_lm[str(c)] for c in sub.columns], rotation=45, ha="right", fontsize=7)
-                ax.set_yticklabels([_lm[str(c)] for c in sub.index], rotation=0, fontsize=7)
-                fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-            with r2:
-                panel_title("Strongest relationships")
-                pairs = corr.where(np.triu(np.ones(corr.shape, dtype=bool), k=1)).stack().dropna()
-                top = pairs.reindex(pairs.abs().sort_values(ascending=False).head(10).index)[::-1]
-                if top.empty:
-                    st.info("No correlations could be computed.")
-                else:
-                    fig, ax = plt.subplots(figsize=(4.6, max(3.0, 0.38 * len(top) + 1.0)))
-                    _lm = label_map(numcols, 14)
-                    labels = [f"{_lm[str(a)]} ↔ {_lm[str(b)]}" for a, b in top.index]
-                    ax.barh(labels, top.values, color=[_BLUE if v >= 0 else _ORANGE for v in top.values], height=.65)
-                    for yy_, v in enumerate(top.values):
-                        ax.text(v + (.03 if v >= 0 else -.03), yy_, f"{v:.2f}", va="center", ha="left" if v >= 0 else "right", fontsize=7, color="#475569")
-                    ax.axvline(0, color="#94a3b8", lw=.8); ax.set_xlim(-1.2, 1.2)
-                    style_ax(ax); ax.tick_params(axis="y", labelsize=7)
+    if _eda_sel == "Relationships":      # only the chosen tab is computed
+        with eda_tabs[4]:
+            if len(numcols) < 2:
+                st.info("Relationships need at least two numeric columns.")
+            else:
+                corr = fast_corr(df[numcols])
+                r1, r2 = st.columns([1.3, 1])
+                with r1:
+                    panel_title("Correlation matrix")
+                    sub = corr
+                    if len(numcols) > 20:
+                        keep = corr.abs().mean().sort_values(ascending=False).head(20).index
+                        sub = corr.loc[keep, keep]
+                        st.caption("Showing the 20 most correlated columns.")
+                    side = max(4.0, min(6.5, len(sub) * .42))
+                    fig, ax = plt.subplots(figsize=(side * 1.15, side))
+                    sns.heatmap(sub, mask=np.triu(np.ones(sub.shape, dtype=bool), k=1), cmap=_DIV_CMAP, vmin=-1, vmax=1, center=0,
+                                annot=len(sub) <= 10, fmt=".2f", annot_kws=dict(size=7), linewidths=.6, linecolor="white",
+                                cbar_kws=dict(shrink=.8), ax=ax)
+                    _lm = label_map(sub.columns, 14)
+                    ax.set_xticklabels([_lm[str(c)] for c in sub.columns], rotation=45, ha="right", fontsize=7)
+                    ax.set_yticklabels([_lm[str(c)] for c in sub.index], rotation=0, fontsize=7)
                     fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-                    st.caption("Blue: the columns rise together. Orange: one rises as the other falls." + (" Labels show only the part of each name that differs. Full names are in the Column explorer." if any(k != v for k, v in _lm.items()) else ""))
+                with r2:
+                    panel_title("Strongest relationships")
+                    pairs = corr.where(np.triu(np.ones(corr.shape, dtype=bool), k=1)).stack().dropna()
+                    top = pairs.reindex(pairs.abs().sort_values(ascending=False).head(10).index)[::-1]
+                    if top.empty:
+                        st.info("No correlations could be computed.")
+                    else:
+                        fig, ax = plt.subplots(figsize=(4.6, max(3.0, 0.38 * len(top) + 1.0)))
+                        _lm = label_map(numcols, 14)
+                        labels = [f"{_lm[str(a)]} ↔ {_lm[str(b)]}" for a, b in top.index]
+                        ax.barh(labels, top.values, color=[_BLUE if v >= 0 else _ORANGE for v in top.values], height=.65)
+                        for yy_, v in enumerate(top.values):
+                            ax.text(v + (.03 if v >= 0 else -.03), yy_, f"{v:.2f}", va="center", ha="left" if v >= 0 else "right", fontsize=7, color="#475569")
+                        ax.axvline(0, color="#94a3b8", lw=.8); ax.set_xlim(-1.2, 1.2)
+                        style_ax(ax); ax.tick_params(axis="y", labelsize=7)
+                        fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+                        st.caption("Blue: the columns rise together. Orange: one rises as the other falls." + (" Labels show only the part of each name that differs. Full names are in the Column explorer." if any(k != v for k, v in _lm.items()) else ""))
 
-            panel_title("Compare two attributes")
-            s1, s2 = st.columns(2)
-            xx = s1.selectbox("X axis", numcols, key="eda_scx", format_func=lambda c: short_label(c, 30))
-            yy = s2.selectbox("Y axis", [c for c in numcols if c != xx], key="eda_scy", format_func=lambda c: short_label(c, 30))
-            hue = "None"
-            pdat = df[[xx, yy] + ([hue] if hue != "None" else [])].dropna()
-            if len(pdat) > 5000:
-                pdat = pdat.sample(5000, random_state=0)
-            p1, p2 = st.columns(2)
-            with p1:
-                fig, ax = plt.subplots(figsize=(5.2, 3.6))
-                if hue == "None":
-                    ax.scatter(pdat[xx], pdat[yy], alpha=.65, color="#4299e1", edgecolors="#2b6cb0", linewidth=.4, s=30)
-                else:
-                    for g, sub_ in pdat.groupby(hue):
-                        ax.scatter(sub_[xx], sub_[yy], alpha=.7, s=30, label=short_label(g, 18), edgecolors="white", linewidth=.4)
-                    ax.legend(title=short_label(hue, 20), fontsize=7, title_fontsize=7, frameon=False, loc="best")
-                r_txt = ""
-                if len(pdat) > 2 and pdat[xx].nunique() > 1:
-                    m, b = np.polyfit(pdat[xx], pdat[yy], 1)
-                    xs = np.array([pdat[xx].min(), pdat[xx].max()])
-                    ax.plot(xs, m * xs + b, color=_ORANGE, lw=1.6, ls="--")
-                    r_txt = f"  ·  r = {pdat[xx].corr(pdat[yy]):.2f}"
-                ax.set_xlabel(short_label(xx, 28), fontsize=8); ax.set_ylabel(short_label(yy, 28), fontsize=8)
-                style_ax(ax, f"Scatter{r_txt}")
-                fig.tight_layout(); st.pyplot(fig); plt.close(fig)
-            with p2:
-                if hue == "None":
-                    fig, (ba, bb) = plt.subplots(1, 2, figsize=(5.2, 3.6))
-                    for ax, col, color in ((ba, xx, "#bfdbfe"), (bb, yy, "#fed7aa")):
-                        ax.boxplot(pdat[col], patch_artist=True, widths=.5, boxprops=dict(facecolor=color, color="#475569"),
-                                   medianprops=dict(color="#c05621", linewidth=2),
-                                   flierprops=dict(marker="o", markersize=3, markerfacecolor=_ORANGE, markeredgecolor="none", alpha=.6))
-                        ax.set_xticks([]); style_ax(ax, short_label(col, 18), 9)
-                else:
+                panel_title("Compare two attributes")
+                s1, s2 = st.columns(2)
+                xx = s1.selectbox("X axis", numcols, key="eda_scx", format_func=lambda c: short_label(c, 30))
+                yy = s2.selectbox("Y axis", [c for c in numcols if c != xx], key="eda_scy", format_func=lambda c: short_label(c, 30))
+                hue = "None"
+                pdat = df[[xx, yy] + ([hue] if hue != "None" else [])].dropna()
+                if len(pdat) > 5000:
+                    pdat = pdat.sample(5000, random_state=0)
+                p1, p2 = st.columns(2)
+                with p1:
                     fig, ax = plt.subplots(figsize=(5.2, 3.6))
-                    groups = [(g, s_[yy].values) for g, s_ in pdat.groupby(hue)]
-                    bp = ax.boxplot([v for _, v in groups], patch_artist=True, widths=.6, medianprops=dict(color="#c05621", linewidth=2),
-                                    flierprops=dict(marker="o", markersize=3, markeredgecolor="none", alpha=.5))
-                    cyc = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-                    for i, patch in enumerate(bp["boxes"]):
-                        patch.set_facecolor(cyc[i % len(cyc)]); patch.set_alpha(.45); patch.set_edgecolor("#475569")
-                    ax.set_xticks(range(1, len(groups) + 1))
-                    ax.set_xticklabels([short_label(g, 12) for g, _ in groups], rotation=30, ha="right")
-                    style_ax(ax, f"{short_label(yy, 22)} by {short_label(hue, 16)}")
-                fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+                    if hue == "None":
+                        ax.scatter(pdat[xx], pdat[yy], alpha=.65, color="#4299e1", edgecolors="#2b6cb0", linewidth=.4, s=30)
+                    else:
+                        for g, sub_ in pdat.groupby(hue):
+                            ax.scatter(sub_[xx], sub_[yy], alpha=.7, s=30, label=short_label(g, 18), edgecolors="white", linewidth=.4)
+                        ax.legend(title=short_label(hue, 20), fontsize=7, title_fontsize=7, frameon=False, loc="best")
+                    r_txt = ""
+                    if len(pdat) > 2 and pdat[xx].nunique() > 1:
+                        m, b = np.polyfit(pdat[xx], pdat[yy], 1)
+                        xs = np.array([pdat[xx].min(), pdat[xx].max()])
+                        ax.plot(xs, m * xs + b, color=_ORANGE, lw=1.6, ls="--")
+                        r_txt = f"  ·  r = {pdat[xx].corr(pdat[yy]):.2f}"
+                    ax.set_xlabel(short_label(xx, 28), fontsize=8); ax.set_ylabel(short_label(yy, 28), fontsize=8)
+                    style_ax(ax, f"Scatter{r_txt}")
+                    fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+                with p2:
+                    if hue == "None":
+                        fig, (ba, bb) = plt.subplots(1, 2, figsize=(5.2, 3.6))
+                        for ax, col, color in ((ba, xx, "#bfdbfe"), (bb, yy, "#fed7aa")):
+                            ax.boxplot(pdat[col], patch_artist=True, widths=.5, boxprops=dict(facecolor=color, color="#475569"),
+                                       medianprops=dict(color="#c05621", linewidth=2),
+                                       flierprops=dict(marker="o", markersize=3, markerfacecolor=_ORANGE, markeredgecolor="none", alpha=.6))
+                            ax.set_xticks([]); style_ax(ax, short_label(col, 18), 9)
+                    else:
+                        fig, ax = plt.subplots(figsize=(5.2, 3.6))
+                        groups = [(g, s_[yy].values) for g, s_ in pdat.groupby(hue)]
+                        bp = ax.boxplot([v for _, v in groups], patch_artist=True, widths=.6, medianprops=dict(color="#c05621", linewidth=2),
+                                        flierprops=dict(marker="o", markersize=3, markeredgecolor="none", alpha=.5))
+                        cyc = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+                        for i, patch in enumerate(bp["boxes"]):
+                            patch.set_facecolor(cyc[i % len(cyc)]); patch.set_alpha(.45); patch.set_edgecolor("#475569")
+                        ax.set_xticks(range(1, len(groups) + 1))
+                        ax.set_xticklabels([short_label(g, 12) for g, _ in groups], rotation=30, ha="right")
+                        style_ax(ax, f"{short_label(yy, 22)} by {short_label(hue, 16)}")
+                    fig.tight_layout(); st.pyplot(fig); plt.close(fig)
 
     # ──────────────────────────── Column explorer ────────────────────────────
-    with eda_tabs[5]:
-        sel = st.selectbox("Choose a column", list(df.columns), key="eda_col",
-                           format_func=lambda c: f"{short_label(c, 44)}  ·  {df[c].dtype}")
-        s = df[sel]
-        is_num = sel in numcols
-        if len(str(sel)) > 40:
-            st.markdown(f'<div class="dm-fullname"><span>Full name</span><code>{__import__("html").escape(str(sel))}</code></div>', unsafe_allow_html=True)
-        left, right = st.columns([1, 1.5])
-        with left:
-            modes = s.mode(dropna=True)
-            m1, m2 = st.columns(2)
-            m1.metric("Distinct values", f"{s.nunique(dropna=True):,}")
-            m2.metric(f"Missing · {s.isna().mean():.1%}", f"{int(s.isna().sum()):,}")
-            m3, m4 = st.columns(2)
-            m3.metric("Mode" + (f" (+{len(modes) - 1} tied)" if len(modes) > 1 else ""), short_label(modes.iloc[0], 16) if len(modes) else "—")
-            vc = s.value_counts(dropna=True)
-            if is_num:
-                m4.metric("Mean", f"{s.mean():.4g}" if s.notna().any() else "—")
-                if s.notna().any():
-                    q = s.quantile([0, .25, .5, .75, 1])
-                    show_table(pd.DataFrame({"Statistic": ["Minimum", "Q1", "Median", "Q3", "Maximum", "Std dev"],
-                                             "Value": [q[0], q[.25], q[.5], q[.75], q[1], s.std()]}))
-            else:
-                m4.metric("Top share", f"{vc.iloc[0] / vc.sum():.0%}" if len(vc) else "—")
-                if len(vc):
-                    top_tbl = vc.head(8).rename_axis("Value").reset_index(name="Count")
-                    top_tbl["Share %"] = (top_tbl["Count"] / vc.sum() * 100).round(1)
-                    top_tbl["Value"] = top_tbl["Value"].astype(str)
-                    show_table(top_tbl)
-        with right:
-            if s.notna().sum() == 0:
-                st.info("All values are missing in this column.")
-            elif is_num:
-                d = s.dropna()
-                fig, (axb, axh) = plt.subplots(2, 1, figsize=(6.2, 4.2), sharex=True, gridspec_kw={"height_ratios": [1, 4], "hspace": .06})
-                hbox(axb, d, patch_artist=True, widths=.6, boxprops=dict(facecolor="#bfdbfe", color="#2b6cb0"),
-                            medianprops=dict(color=_ORANGE, linewidth=2), whiskerprops=dict(color="#2b6cb0"), capprops=dict(color="#2b6cb0"),
-                            flierprops=dict(marker="o", markersize=3, markerfacecolor=_ORANGE, markeredgecolor="none", alpha=.6))
-                axb.set_yticks([]); axb.grid(axis="y", visible=False); style_ax(axb)
-                axh.hist(d, bins=min(40, max(8, int(np.sqrt(len(d))))), color="#4299e1", edgecolor="white", linewidth=.5)
-                axh.axvline(d.mean(), color="#2b6cb0", lw=1.6, label=f"mean {d.mean():.3g}")
-                axh.axvline(d.median(), color=_ORANGE, lw=1.6, ls="--", label=f"median {d.median():.3g}")
-                axh.legend(fontsize=7, frameon=False); style_ax(axh)
-                axb.set_title(short_label(sel, 40), fontsize=10, color="#0f172a", loc="left", pad=6)
-                st.pyplot(fig); plt.close(fig)
-            else:
-                top = vc.head(12)[::-1]
-                fig, ax = plt.subplots(figsize=(6.2, max(2.6, 0.34 * len(top) + 1.0)))
-                ax.barh([short_label(v, 28) for v in top.index.astype(str)], top.values, color="#4299e1", height=.65)
-                for yy_, v in enumerate(top.values):
-                    ax.text(v, yy_, f" {v:,}", va="center", fontsize=7, color="#475569")
-                ax.set_xlim(0, top.max() * 1.15)
-                style_ax(ax, f"{short_label(sel, 36)} — top {len(top)} of {len(vc)} values", 10)
-                fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+    if _eda_sel == "Column explorer":      # only the chosen tab is computed
+        with eda_tabs[5]:
+            sel = st.selectbox("Choose a column", list(df.columns), key="eda_col",
+                               format_func=lambda c: f"{short_label(c, 44)}  ·  {df[c].dtype}")
+            s = df[sel]
+            is_num = sel in numcols
+            if len(str(sel)) > 40:
+                st.markdown(f'<div class="dm-fullname"><span>Full name</span><code>{__import__("html").escape(str(sel))}</code></div>', unsafe_allow_html=True)
+            left, right = st.columns([1, 1.5])
+            with left:
+                modes = s.mode(dropna=True)
+                m1, m2 = st.columns(2)
+                m1.metric("Distinct values", f"{s.nunique(dropna=True):,}")
+                m2.metric(f"Missing · {s.isna().mean():.1%}", f"{int(s.isna().sum()):,}")
+                m3, m4 = st.columns(2)
+                m3.metric("Mode" + (f" (+{len(modes) - 1} tied)" if len(modes) > 1 else ""), short_label(modes.iloc[0], 16) if len(modes) else "—")
+                vc = s.value_counts(dropna=True)
+                if is_num:
+                    m4.metric("Mean", f"{s.mean():.4g}" if s.notna().any() else "—")
+                    if s.notna().any():
+                        q = s.quantile([0, .25, .5, .75, 1])
+                        show_table(pd.DataFrame({"Statistic": ["Minimum", "Q1", "Median", "Q3", "Maximum", "Std dev"],
+                                                 "Value": [q[0], q[.25], q[.5], q[.75], q[1], s.std()]}))
+                else:
+                    m4.metric("Top share", f"{vc.iloc[0] / vc.sum():.0%}" if len(vc) else "—")
+                    if len(vc):
+                        top_tbl = vc.head(8).rename_axis("Value").reset_index(name="Count")
+                        top_tbl["Share %"] = (top_tbl["Count"] / vc.sum() * 100).round(1)
+                        top_tbl["Value"] = top_tbl["Value"].astype(str)
+                        show_table(top_tbl)
+            with right:
+                if s.notna().sum() == 0:
+                    st.info("All values are missing in this column.")
+                elif is_num:
+                    d = s.dropna()
+                    fig, (axb, axh) = plt.subplots(2, 1, figsize=(6.2, 4.2), sharex=True, gridspec_kw={"height_ratios": [1, 4], "hspace": .06})
+                    hbox(axb, d, patch_artist=True, widths=.6, boxprops=dict(facecolor="#bfdbfe", color="#2b6cb0"),
+                                medianprops=dict(color=_ORANGE, linewidth=2), whiskerprops=dict(color="#2b6cb0"), capprops=dict(color="#2b6cb0"),
+                                flierprops=dict(marker="o", markersize=3, markerfacecolor=_ORANGE, markeredgecolor="none", alpha=.6))
+                    axb.set_yticks([]); axb.grid(axis="y", visible=False); style_ax(axb)
+                    axh.hist(d, bins=min(40, max(8, int(np.sqrt(len(d))))), color="#4299e1", edgecolor="white", linewidth=.5)
+                    axh.axvline(d.mean(), color="#2b6cb0", lw=1.6, label=f"mean {d.mean():.3g}")
+                    axh.axvline(d.median(), color=_ORANGE, lw=1.6, ls="--", label=f"median {d.median():.3g}")
+                    axh.legend(fontsize=7, frameon=False); style_ax(axh)
+                    axb.set_title(short_label(sel, 40), fontsize=10, color="#0f172a", loc="left", pad=6)
+                    st.pyplot(fig); plt.close(fig)
+                else:
+                    top = vc.head(12)[::-1]
+                    fig, ax = plt.subplots(figsize=(6.2, max(2.6, 0.34 * len(top) + 1.0)))
+                    ax.barh([short_label(v, 28) for v in top.index.astype(str)], top.values, color="#4299e1", height=.65)
+                    for yy_, v in enumerate(top.values):
+                        ax.text(v, yy_, f" {v:,}", va="center", fontsize=7, color="#475569")
+                    ax.set_xlim(0, top.max() * 1.15)
+                    style_ax(ax, f"{short_label(sel, 36)} — top {len(top)} of {len(vc)} values", 10)
+                    fig.tight_layout(); st.pyplot(fig); plt.close(fig)
 
 
 
@@ -2092,12 +2122,11 @@ if df is not None:
 target_col = None
 if df is not None:
     section_header("Target & data types",
-                   "Choose the column to predict (optional for clustering) and check each column's type before cleaning.",
+                   "Choose the column to predict ",
                    2, "sec-target")
     work = df.copy()
     NONE = "— none —"
-    # The target is chosen in the "Target variable" tab, but the "Column types" tab renders first,
-    # so read the current choice here (same default as the selectbox below) to keep it out of that list.
+ 
     _tgt_pre = st.session_state.get("tgt_col_sel")
     if _tgt_pre not in [NONE] + list(df.columns):
         _tgt_pre = list(df.columns)[-1] if mode == "sup" else NONE
@@ -2106,9 +2135,8 @@ if df is not None:
     # ── Column types (computed first: the target is converted on the retyped data) ──
     with tab_types:
         cols_list = [c for c in df.columns if c != _tgt_pre]      # the target is typed in "Target variable"
-        if _tgt_pre != NONE:
-            st.caption(f"Target `{short_label(_tgt_pre, 30)}` is not listed here: set its type in "
-                       "**Target variable → Target type**.")
+        
+
         def _kind(s):
             if pd.api.types.is_datetime64_any_dtype(s):
                 return "Datetime"
@@ -2116,7 +2144,7 @@ if df is not None:
         types_df = pd.DataFrame({
             "Column": [str(c) for c in cols_list],
             "Current": [str(df[c].dtype) for c in cols_list],
-            "Detected as": [_kind(df[c]) for c in cols_list],
+    
             "Example values": [", ".join(short_label(v, 12) for v in df[c].dropna().unique()[:3]) for c in cols_list],
         })
         show_table(types_df)
@@ -2278,8 +2306,12 @@ if df is not None:
                 elif ttype == T_BIN:                                 # binary
                     if src_num and n_uni > 2:
                         span = float(src.max() - src.min())
-                        thr_v = st.number_input("Values ≥ threshold become 1", value=float(src.median()),
-                                                step=(span / 100 if span > 0 else 1.0), format="%.4g", key=f"tgt_thr_{tgt_name}")
+                        # form: the page reruns once on "Apply", not on every keystroke / ▲▼ click
+                        with st.form(f"thr_form_{tgt_name}", border=False):
+                            thr_v = st.number_input("Values ≥ threshold become 1", value=float(src.median()),
+                                                    step=(span / 100 if span > 0 else 1.0), format="%.4g",
+                                                    key=f"tgt_thr_{tgt_name}")
+                            st.form_submit_button("Apply threshold")
                         new_t = (src >= thr_v).astype(float).where(src.notna())
                         rule = f"1 = value ≥ {thr_v:.4g}, 0 = otherwise."
                     else:

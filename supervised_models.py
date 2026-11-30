@@ -65,7 +65,7 @@ ALGOS = [
      "best": ["Interpretability", "Non-linear patterns", "Feature importance"]},
     {"key": "reg", "name": "Linear regression", "tag": "Linear model", "tasks": "Regression",
      "desc": "Fits a straight-line relationship between the features and a numeric target. "
-             "Use a single feature (simple) or all of them (multiple).",
+             "Use all the features (multiple) or just their first principal component, PC1 (simple).",
      "best": ["Baselines", "Explainable coefficients", "Large datasets"]},
     {"key": "mlp", "name": "MLP", "tag": "Neural network", "tasks": "Classification · Regression",
      "desc": "A feed-forward neural network trained with back-propagation. It can learn complex, non-linear patterns.",
@@ -76,8 +76,7 @@ CLASSIFICATION_ONLY = {"nb", "c45"}
 REGRESSION_ONLY = {"reg"}
 C45_MAX_ROWS = 2000      # C4.5 (pure Python) is trained on a sample above this size
 
-KNN_METRICS = {"Euclidean": ("minkowski", 2), "Manhattan": ("minkowski", 1), "Chebyshev": ("chebyshev", None),
-               "Cosine": ("cosine", None), "Minkowski": ("minkowski", None)}
+KNN_METRICS = {"Euclidean": ("minkowski", 2), "Manhattan": ("minkowski", 1)}
 CART_CRIT = {"Gini": "gini", "Entropy": "entropy", "Log loss": "log_loss",
              "Squared error": "squared_error", "Absolute error": "absolute_error"}
 MLP_ACT = {"ReLU": "relu", "Tanh": "tanh", "Logistic": "logistic", "Identity": "identity"}
@@ -859,7 +858,7 @@ def tune(key, params, task, prep, settings, progress=None):
         k_max = max(1, min(29, int(len(X) * (1 - 1 / folds)) - 1))   # slider goes up to 30
         ks = list(range(1, k_max + 1, 2))
         series = []
-        names = ["Euclidean", "Manhattan", "Chebyshev", "Cosine"]
+        names = ["Euclidean", "Manhattan"]
         for n_i, name in enumerate(names):
             pipe = make_pipeline("knn", dict(params, metric=name), task, prep, seed)
             _, te, sd = _curve(pipe, X, y, "model__n_neighbors", ks, cv, scoring)
@@ -975,15 +974,6 @@ def tune(key, params, task, prep, settings, progress=None):
                        "note": note + f" {folds}-fold CV, at most {fast['epochs']} epochs per fit.",
                        "best": {"label": f"{b1[1]} neurons per layer", "score": b1[2],
                                 "set": {f"mlp_n{j}": int(b1[1]) for j in range(n_layers)}}})
-        if params["solver"] != "L-BFGS":
-            tr2, te2, sd2 = _curve(pipe, X, y, "model__learning_rate_init", LR_GRID, cv, scoring)
-            s2 = [{"name": "Validation (CV)", "x": LR_GRID, "y": te2.tolist(), "std": sd2.tolist()},
-                  {"name": "Training", "x": LR_GRID, "y": tr2.tolist(), "std": None, "style": "dashed"}]
-            b2 = _best(s2)
-            charts.append({"title": f"MLP — {score_name} vs learning rate", "xlabel": "learning rate (log scale)",
-                           "xlog": True, "series": s2, "score": score_name,
-                           "note": "Too small: training stalls. Too large: the loss jumps around and never settles.",
-                           "best": {"label": f"learning rate = {b2[1]:g}", "score": b2[2], "set": {"mlp_lr": b2[1]}}})
         if progress:
             progress(1.0)
     return charts
