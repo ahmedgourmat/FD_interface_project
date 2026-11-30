@@ -1633,6 +1633,16 @@ def is_plain_numeric(s):
     return pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
 
 
+def text_to_numeric(s):
+    """Read text as numbers: tolerates spaces, %, currency signs and a decimal comma ("1 250,5" -> 1250.5)."""
+    if is_plain_numeric(s):
+        return s
+    t = s.astype("string").str.strip().str.replace(r"[\s\u00a0%$€£]", "", regex=True)
+    plain = pd.to_numeric(t, errors="coerce").astype(float)
+    comma = pd.to_numeric(t.str.replace(",", ".", regex=False), errors="coerce").astype(float)
+    return plain.fillna(comma)
+
+
 def target_distribution(ax, s, title, color, order=None):
     """Histogram for continuous targets, bars for classes."""
     style_ax(ax, title)
@@ -1729,9 +1739,7 @@ if df is not None:
     if _zero_info:
         with st.container(border=True):
             st.markdown("**Zeros found in numeric columns**")
-            st.caption("In some datasets a 0 really means “no value” (for example a blood pressure or a BMI of 0). "
-                       "Choose the columns where 0 should count as a missing value. They are then handled "
-                       "like any other missing value.")
+            
             show_table(pd.DataFrame(_zero_info))
             _opts = [r["Column"] for r in _zero_info]
             _likely = [r["Column"] for r in _zero_info if r["Likely missing"]]
@@ -1974,11 +1982,10 @@ if df is not None:
                     st.caption("Blue: the columns rise together. Orange: one rises as the other falls." + (" Labels show only the part of each name that differs. Full names are in the Column explorer." if any(k != v for k, v in _lm.items()) else ""))
 
             panel_title("Compare two attributes")
-            s1, s2, s3 = st.columns(3)
+            s1, s2 = st.columns(2)
             xx = s1.selectbox("X axis", numcols, key="eda_scx", format_func=lambda c: short_label(c, 30))
             yy = s2.selectbox("Y axis", [c for c in numcols if c != xx], key="eda_scy", format_func=lambda c: short_label(c, 30))
-            hue_opts = ["None"] + [c for c in catcols if 1 < df[c].nunique() <= 12]
-            hue = s3.selectbox("Colour by", hue_opts, key="eda_hue", format_func=lambda c: short_label(c, 30))
+            hue = "None"
             pdat = df[[xx, yy] + ([hue] if hue != "None" else [])].dropna()
             if len(pdat) > 5000:
                 pdat = pdat.sample(5000, random_state=0)
@@ -2088,41 +2095,84 @@ if df is not None:
                    "Choose the column to predict (optional for clustering) and check each column's type before cleaning.",
                    2, "sec-target")
     work = df.copy()
+    NONE = "— none —"
+    # The target is chosen in the "Target variable" tab, but the "Column types" tab renders first,
+    # so read the current choice here (same default as the selectbox below) to keep it out of that list.
+    _tgt_pre = st.session_state.get("tgt_col_sel")
+    if _tgt_pre not in [NONE] + list(df.columns):
+        _tgt_pre = list(df.columns)[-1] if mode == "sup" else NONE
     tab_tgt, tab_types = pill_tabs(["Target variable", "Column types"], "tgt_tabs")
 
     # ── Column types (computed first: the target is converted on the retyped data) ──
     with tab_types:
-        cols_list = list(df.columns)
+        cols_list = [c for c in df.columns if c != _tgt_pre]      # the target is typed in "Target variable"
+        if _tgt_pre != NONE:
+            st.caption(f"Target `{short_label(_tgt_pre, 30)}` is not listed here: set its type in "
+                       "**Target variable → Target type**.")
         def _kind(s):
             if pd.api.types.is_datetime64_any_dtype(s):
                 return "Datetime"
             return "Numeric" if is_plain_numeric(s) else "Categorical"
         types_df = pd.DataFrame({
             "Column": [str(c) for c in cols_list],
-            "Current": [str(t) for t in df.dtypes],
+            "Current": [str(df[c].dtype) for c in cols_list],
             "Detected as": [_kind(df[c]) for c in cols_list],
             "Example values": [", ".join(short_label(v, 12) for v in df[c].dropna().unique()[:3]) for c in cols_list],
-            "Convert to": ["Keep"] * len(cols_list),
         })
-        _opts = ["Keep", "Numeric", "Numeric (label-encode)", "Categorical", "Datetime"]
-        _cfg = {"Convert to": st.column_config.SelectboxColumn("Convert to", options=_opts, required=True)}
-        _key = f"types_editor_{uploaded_file.name}_{len(cols_list)}"
-        _common = dict(hide_index=True, key=_key, disabled=["Column", "Current", "Detected as", "Example values"], column_config=_cfg)
-        try:
-            edited = st.data_editor(types_df, width="stretch", **_common)
-        except Exception:
-            edited = st.data_editor(types_df, use_container_width=True, **_common)
+        show_table(types_df)
 
-        notes = []
-        for c, to in zip(cols_list, edited["Convert to"]):
+        _opts = ["Keep", "Numeric", "Integer", "Numeric (label-encode)", "Categorical", "Datetime"]
+        _fk = uploaded_file.name
+        if st.session_state.get("types_file") != _fk:
+            st.session_state.update(types_file=_fk, types_choice={}, types_ver=0)
+        _choice, _ver = st.session_state["types_choice"], st.session_state["types_ver"]
+
+        # quick "apply to all" controls (same idea as the pre-processing steps)
+        q1, q2, q3, _sp = st.columns([2.2, 1.2, 1.2, 2.6])
+        all_t = q1.selectbox("Type for every column", _opts[1:], index=2, key="types_all",
+                             help="Numeric / Integer / label-encode are applied to the text columns, "
+                                  "Categorical to the numeric ones, Datetime to the text ones.")
+        q2.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        q3.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        if q2.button("Apply to all", key="types_apply_all", type="primary", width="stretch"):
+            _from = "Numeric" if all_t == "Categorical" else "Categorical"
+            st.session_state["types_choice"] = {**_choice, **{c: all_t for c in cols_list if _kind(df[c]) == _from}}
+            st.session_state["types_ver"] += 1
+            st.rerun()
+        if q3.button("Reset", key="types_reset", width="stretch"):
+            st.session_state["types_choice"] = {}
+            st.session_state["types_ver"] += 1
+            st.rerun()
+
+        panel_title("Type per column")
+        _grid = st.columns(3)
+        chosen = {}
+        for i, c in enumerate(cols_list):
+            chosen[c] = _grid[i % 3].selectbox(f"{short_label(c, 24)} · {df[c].dtype}", _opts,
+                                               index=_opts.index(_choice.get(c, "Keep")),
+                                               key=f"types_sel_{_fk}_{_ver}_{c}")
+
+        notes, type_maps = [], {}
+        for c, to in chosen.items():
             if to == "Keep":
                 continue
             before_na = int(work[c].isna().sum())
             if to == "Numeric":
-                work[c] = pd.to_numeric(work[c], errors="coerce")
+                num = text_to_numeric(work[c])
+                if not is_plain_numeric(work[c]) and num.notna().sum() < 0.5 * max(work[c].notna().sum(), 1):
+                    # the text isn't numbers (e.g. "tested_positive"): label-encode instead of blanking the column
+                    cat = pd.Categorical(work[c])
+                    num = pd.Series(np.where(cat.codes >= 0, cat.codes, np.nan), index=work.index)
+                    type_maps[c] = pd.DataFrame({"Value": [str(v) for v in cat.categories], "Code": range(len(cat.categories))})
+                    to = "Numeric (label-encode)"
+                work[c] = num
+            elif to == "Integer":
+                num = text_to_numeric(work[c]).round()
+                work[c] = num.astype("int64") if num.notna().all() else num  # stays float if some values are missing
             elif to == "Numeric (label-encode)":
                 cat = pd.Categorical(work[c])
                 work[c] = pd.Series(np.where(cat.codes >= 0, cat.codes, np.nan), index=work.index)
+                type_maps[c] = pd.DataFrame({"Value": [str(v) for v in cat.categories], "Code": range(len(cat.categories))})
             elif to == "Categorical":
                 work[c] = to_categorical(work[c])
             elif to == "Datetime":
@@ -2135,11 +2185,10 @@ if df is not None:
                     st.warning(f"`{short_label(c, 30)}`: {lost:,} value(s) could not be read as {t.lower()} and are now missing. "
                                "For text categories, try “Numeric (label-encode)”.")
         else:
-            st.caption("Choose a type in the “Convert to” column to change how a column is read.")
+            st.caption("Pick a type for a column, or use “Apply to all” to convert every text column at once.")
 
     # ── Target variable ──
     with tab_tgt:
-        NONE = "— none —"
         cols_work = list(work.columns)
         c_sel, c_vis = st.columns([1, 1.5])
         with c_sel:
@@ -2152,26 +2201,40 @@ if df is not None:
                 src_num = is_plain_numeric(src)
                 n_uni = int(src.nunique(dropna=True))
                 st.caption(f"Detected: **{'continuous' if src_num and n_uni > 15 else 'classes'}** · {n_uni} distinct values · {int(src.isna().sum()):,} missing")
-                type_opts = ["Keep as is", "Continuous (numeric)", "Classes (categorical)", "Binary (0/1)"]
+                T_KEEP, T_CONT, T_INT, T_LABEL, T_CLASS, T_BIN = (
+                    "Keep as is", "Continuous (numeric)", "Integer", "Numeric (label-encode)",
+                    "Classes (categorical)", "Binary (0/1)")
+                type_opts = [T_KEEP, T_CONT, T_INT, T_LABEL, T_CLASS, T_BIN]
                 ttype = st.selectbox("Target type", type_opts, key="tgt_type")
                 new_t, mapping, order, rule = src.copy(), None, None, None
 
-                if ttype == type_opts[1]:                                   # continuous
-                    if src_num:
+                def _label_encode(s_):
+                    cat = pd.Categorical(s_)
+                    codes = pd.Series(np.where(cat.codes >= 0, cat.codes, np.nan), index=s_.index)
+                    return codes, pd.DataFrame({"Value": [str(v) for v in cat.categories], "Code": range(len(cat.categories))})
+
+                if ttype in (T_CONT, T_INT, T_LABEL):                       # numeric targets
+                    if ttype == T_LABEL:
+                        new_t, mapping = _label_encode(src)
+                        rule = "Values label-encoded (sorted order)."
+                    elif src_num:
                         pass
                     elif pd.api.types.is_bool_dtype(src):
                         new_t = src.astype(float)
                     else:
-                        num = pd.to_numeric(src, errors="coerce")
+                        num = text_to_numeric(src)
                         if num.notna().sum() >= 0.5 * max(src.notna().sum(), 1):
                             new_t, rule = num, "Text values read as numbers."
                         else:
-                            cat = pd.Categorical(src)
-                            new_t = pd.Series(np.where(cat.codes >= 0, cat.codes, np.nan), index=src.index)
-                            mapping = pd.DataFrame({"Value": [str(v) for v in cat.categories], "Code": range(len(cat.categories))})
+                            new_t, mapping = _label_encode(src)
                             rule = "Text categories label-encoded (alphabetical order)."
+                    if ttype == T_INT:
+                        new_t = new_t.round()
+                        if new_t.notna().all():
+                            new_t = new_t.astype("int64")
+                        rule = ((rule + " ") if rule else "") + "Rounded to whole numbers."
 
-                elif ttype == type_opts[2]:                                 # classes
+                elif ttype == T_CLASS:                                 # classes
                     binned_done = False
                     if src_num and n_uni > 10:
                         how = st.radio("Make classes by", ["Grouping values into bins", "Each distinct value is a class"],
@@ -2212,7 +2275,7 @@ if df is not None:
                             order = [o for o in (order or shares.index.tolist()) if o not in set(rare)] + ["Other"]
                             rule = (rule or "") + f" {len(rare)} rare class(es) merged into “Other”."
 
-                elif ttype == type_opts[3]:                                 # binary
+                elif ttype == T_BIN:                                 # binary
                     if src_num and n_uni > 2:
                         span = float(src.max() - src.min())
                         thr_v = st.number_input("Values ≥ threshold become 1", value=float(src.median()),
@@ -2236,10 +2299,10 @@ if df is not None:
                 panel_title("Target distribution before and after")
                 fig, (a1, a2) = plt.subplots(1, 2, figsize=(7.6, 3.1))
                 target_distribution(a1, src, "Before", _BLUE)
-                target_distribution(a2, new_t, "After" if ttype != type_opts[0] else "After (unchanged)", _ORANGE, order)
+                target_distribution(a2, new_t, "After" if ttype != T_KEEP else "After (unchanged)", _ORANGE, order)
                 fig.tight_layout(); st.pyplot(fig); plt.close(fig)
 
-                is_cont = is_plain_numeric(new_t) and new_t.nunique(dropna=True) > 15
+                is_cont = is_plain_numeric(new_t) and (new_t.nunique(dropna=True) > 15 or ttype == T_CONT)
                 chips = [f"Task · {'Regression' if is_cont else 'Classification'}",
                          "continuous target" if is_cont else f"{int(new_t.nunique(dropna=True))} classes",
                          f"{int(new_t.isna().sum()):,} missing"]

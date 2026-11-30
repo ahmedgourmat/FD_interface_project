@@ -747,9 +747,7 @@ def _summary_body(df, pp, target, final):
     show_table(final.head(50))
     panel_title("Pipeline log")
     render_log(_all_log(pp, df, target))
-    st.info("**No data leakage.** The values above use all rows so you can check them. When you train a "
-            "model, the data is split first. Means, medians, modes, encoders and scalers are then learned on the "
-            "**training rows only** and applied unchanged to the test data.")
+    
 
 
 def _step_summary(df, pp, target):

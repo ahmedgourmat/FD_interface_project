@@ -79,6 +79,8 @@ def _n_inputs(prep):
 def _setup(prep):
     y = prep.data[prep.target]
     task = sm.detect_task(y)
+    if st.session_state.get("tgt_type") == "Continuous (numeric)" and pd.api.types.is_numeric_dtype(y):
+        task = "Regression"  # the user explicitly chose a continuous target
     with st.expander("Target and evaluation", expanded=True):
         n_cls = int(y.nunique())
         chips = [f"Target · {short_label(prep.target, 28)}", f"Task · {task}"]
@@ -172,10 +174,16 @@ def _hyperparams(k, task, prep, n_train):
             if not numeric:
                 st.warning("Simple regression needs a numeric feature and none is available. Using all features instead.")
                 return {"kind": sm.REG_KINDS[0], "feature": None}
-            if st.session_state.get("reg_feat") not in numeric:
+            feat_opts = numeric + [sm.PCA_FEATURE]
+            if st.session_state.get("reg_feat") not in feat_opts:
                 st.session_state["reg_feat"] = numeric[0]
-            feature = st.selectbox("Feature", numeric, key="reg_feat", format_func=lambda c: short_label(c, 40))
-            st.caption("Fits a line: y = b₀ + b₁·x, using this feature only.")
+            feature = st.selectbox("Feature", feat_opts, key="reg_feat",
+                                   format_func=lambda c: c if c == sm.PCA_FEATURE else short_label(c, 40))
+            if feature == sm.PCA_FEATURE:
+                st.caption(f"Reduces the {len(prep.features)} selected feature(s) to one principal component (PC1), "
+                           "then fits y = b₀ + b₁·PC1. PCA is learned on the training rows only.")
+            else:
+                st.caption("Fits a line: y = b₀ + b₁·x, using this feature only.")
         else:
             st.caption("Uses every feature: y = b₀ + b₁·x₁ + b₂·x₂ + …")
         return {"kind": kind, "feature": feature}
@@ -407,7 +415,12 @@ def _results(r, params, fp):
 
     c1, c2 = st.columns(2)
     with c1:
-        _confusion_plot(r) if task == "Classification" else _pred_vs_actual(r)
+        if r.get("binary_reg"):
+            _confusion_plot({**r, "y_te": r["y_cls_te"], "y_pred": r["y_cls_pred"]})
+        elif task == "Classification":
+            _confusion_plot(r)
+        else:
+            _pred_vs_actual(r)
     with c2:
         _algo_panel(r)
 
@@ -433,6 +446,10 @@ def _results(r, params, fp):
 
 
 # ───────────────────────────── tabs ─────────────────────────────
+def _make_target_numeric():
+    st.session_state["tgt_type"] = "Continuous (numeric)"      # same choice as Target & data types → Target type
+
+
 def _algo_tab(algo, prep, task, settings, fp):
     k = algo["key"]
     best = "".join(f'<span class="dm-chip">{b}</span>' for b in algo["best"])
@@ -446,9 +463,23 @@ def _algo_tab(algo, prep, task, settings, fp):
         return
 
     if k in sm.REGRESSION_ONLY and task == "Classification":
-        st.warning(f"{algo['name']} needs a numeric target, but yours is categorical. Use k-NN, Naive Bayes, "
-                   "C4.5, CART or MLP, or choose a numeric target in “Target & data types”.")
-        return
+        _y = prep.data[prep.target]
+        if pd.api.types.is_numeric_dtype(_y) and not pd.api.types.is_bool_dtype(_y):
+            # numeric target with few values (e.g. a 0/1 target from "Binary (0/1)"): linear regression works on the numbers
+            task = "Regression"
+            settings = {**settings, "score": "R²", "binary_reg": True}   # same split as the classifiers; fp stays the same
+            st.info(f"{algo['name']} uses your numeric target ({_y.nunique()} distinct values, e.g. 0/1) as numbers. "
+                    "Accuracy, Precision, Recall and F1 are computed from its predictions (class 1 when the prediction "
+                    "is ≥ 0.5), so it appears in the comparison table with the other models.")
+        else:
+            st.warning(f"{algo['name']} needs a numeric target, but yours is categorical. Use k-NN, Naive Bayes, "
+                       "C4.5, CART or MLP, or make the target numeric.")
+            st.button("Make the target numeric", key=f"mk_num_{k}", type="primary", on_click=_make_target_numeric,
+                      help="Text labels are converted to numbers (0, 1, 2…, alphabetical order). "
+                           "Same as Target & data types → Target variable → Target type → Continuous (numeric).")
+            st.markdown("Or change it yourself in [Target & data types](#sec-target) → *Target variable* "
+                        "(target) or *Column types* (features).")
+            return
 
     pending = st.session_state.pop(f"pending_{k}", None)      # best values found by the last search
     if pending:
@@ -514,25 +545,32 @@ def _algo_tab(algo, prep, task, settings, fp):
 
 def _comparison(task, fp):
     st.markdown('<div class="dm-subhead">Model comparison</div>', unsafe_allow_html=True)
-    results = [r for r in st.session_state.get("sup_results", {}).values() if r["fp"] == fp and r["task"] == task]
+    results = [r for r in st.session_state.get("sup_results", {}).values() if r["fp"] == fp]
     if not results:
         st.caption("Train at least one model to compare results here. All models use the same data and split.")
         return
-    main = sm.MAIN_METRIC[task]
+    order = ["Accuracy", "Precision", "Recall", "F1-score", "R²", "MAE", "MSE", "RMSE"]
     rows = []
     for r in results:
-        row = {"Algorithm": r["name"], **{k: round(v, 4) for k, v in r["metrics"].items()},
-               f"Train {main}": round(r["metrics_train"][main], 4),
-               }
+        m, mt = r["metrics"], r["metrics_train"]
+        row = {"Algorithm": r["name"]}
+        row.update({k: (round(m[k], 4) if k in m else np.nan) for k in order})
+        row["Train Accuracy"] = round(mt["Accuracy"], 4) if "Accuracy" in mt else np.nan
+        row["Train R²"] = round(mt["R²"], 4) if "R²" in mt else np.nan
         rows.append(row)
-    table = pd.DataFrame(rows).sort_values(main, ascending=False).reset_index(drop=True)
+    table = pd.DataFrame(rows)
+    table = table.loc[:, table.notna().any()]            # drop columns no model has (shown as — when only some do)
+    main = "Accuracy" if "Accuracy" in table.columns else "R²"
+    table = table.sort_values(main, ascending=False, na_position="last").reset_index(drop=True)
     c1, c2 = st.columns([1.4, 1])
     with c1:
         show_table(table)
         best = table.iloc[0]
         st.success(f"Best on the test data: **{best['Algorithm']}** ({main} {best[main]:.3f}).")
+        if main == "Accuracy" and table["Accuracy"].isna().any():
+            st.caption("A dash means the score does not apply to that model.")
     with c2:
-        _hbars(table.set_index("Algorithm")[main], f"{main} on the test data", main)
+        _hbars(table.dropna(subset=[main]).set_index("Algorithm")[main], f"{main} on the test data", main)
 
 
 # ───────────────────────────── entry point ─────────────────────────────

@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
+from sklearn.decomposition import PCA
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score, get_scorer,
@@ -82,6 +83,7 @@ CART_CRIT = {"Gini": "gini", "Entropy": "entropy", "Log loss": "log_loss",
 MLP_ACT = {"ReLU": "relu", "Tanh": "tanh", "Logistic": "logistic", "Identity": "identity"}
 MLP_SOLVER = {"Adam": "adam", "SGD": "sgd", "L-BFGS": "lbfgs"}
 REG_KINDS = ["Multiple linear regression", "Simple linear regression"]
+PCA_FEATURE = "PCA (all selected features)"   # value of the simple-regression "Feature" that means: use PC1
 VAR_SMOOTHING_GRID = [1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]
 NB_ALPHA_GRID = [0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0]
 LR_GRID = [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1]
@@ -184,6 +186,20 @@ class BinnedCategoricalNB(CategoricalNB):
 
     def predict(self, X):
         return self.classes_[np.argmax(self.predict_log_proba(X), axis=1)]
+
+
+class PCALinearRegression(LinearRegression):
+    """Simple linear regression on the 1st principal component of all inputs: y = b0 + b1·PC1.
+
+    PCA is fitted inside fit(), so it only ever sees the training rows."""
+
+    def fit(self, X, y):
+        X = np.asarray(X, dtype=float)
+        self.pca_ = PCA(n_components=1).fit(X)
+        return super().fit(self.pca_.transform(X), y)
+
+    def predict(self, X):
+        return super().predict(self.pca_.transform(np.asarray(X, dtype=float)))
 
 
 class ScaledMLPRegressor(MLPRegressor):
@@ -362,7 +378,7 @@ def make_model(key, p, task, seed):
                   ccp_alpha=float(p["ccp_alpha"]), random_state=seed)
         return DecisionTreeClassifier(**kw) if clf else DecisionTreeRegressor(**kw)
     if key == "reg":
-        return LinearRegression()
+        return PCALinearRegression() if p.get("feature") == PCA_FEATURE else LinearRegression()
     if key == "mlp":
         solver = MLP_SOLVER[p["solver"]]
         kw = dict(hidden_layer_sizes=tuple(int(h) for h in p["hidden"]), activation=MLP_ACT[p["activation"]],
@@ -378,7 +394,8 @@ def make_model(key, p, task, seed):
 def make_pipeline(key, p, task, prep, seed):
     encode = key != "c45"                    # C4.5 branches on the categories themselves
     scale = key not in ("c45", "cart")       # trees don't care about units → readable thresholds
-    features = [p["feature"]] if (key == "reg" and p.get("kind") == "Simple linear regression") else prep.features
+    simple = key == "reg" and p.get("kind") == "Simple linear regression"
+    features = [p["feature"]] if (simple and p.get("feature") != PCA_FEATURE) else prep.features
     pre = build_preprocessor(prep.recipe, features, prep.kinds, encode=encode, scale=scale)
     if key == "c45":
         pre.set_output(transform="pandas")
@@ -402,6 +419,17 @@ def compute_metrics(task, y_true, y_pred):
             "RMSE": float(np.sqrt(mse))}
 
 
+BINARY_THRESHOLD = 0.5
+
+
+def binary_from_regression(y_true, y_pred, thr=BINARY_THRESHOLD):
+    """A regression on a 0/1 target gives numbers: predicted class = 1 when the prediction is >= thr.
+    Returns the true labels and predicted labels as text ('0'/'1'), like the classifiers."""
+    t = np.asarray(y_true, dtype=float).round().astype(int).astype(str)
+    p = (np.asarray(y_pred, dtype=float) >= thr).astype(int).astype(str)
+    return t, p
+
+
 def per_class_report(y_true, y_pred, labels):
     p, r, f, s = precision_recall_fscore_support(y_true, y_pred, labels=labels, zero_division=0)
     return pd.DataFrame({"Class": labels, "Precision": p, "Recall": r, "F1": f, "Support": s}).round(3)
@@ -418,7 +446,10 @@ def train_model(key, params, task, prep, settings):
         raise ValueError("Linear regression needs a numeric target.")
     seed = int(settings["seed"])
     X, y = prepare_xy(prep, task)
-    X_tr, X_te, y_tr, y_te, notes = split_data(X, y, task, settings["test_size"], seed, settings["stratify"])
+    bin_reg = task == "Regression" and bool(settings.get("binary_reg"))      # linear regression on a 0/1 target
+    # same split as the classifiers (stratified on the 0/1 values), so the models can be compared
+    X_tr, X_te, y_tr, y_te, notes = split_data(X, y, "Classification" if bin_reg else task,
+                                               settings["test_size"], seed, settings["stratify"])
     if key == "c45" and len(X_tr) > C45_MAX_ROWS:
         n0 = len(X_tr)
         X_tr, y_tr = _subsample(X_tr, y_tr, C45_MAX_ROWS, seed)
@@ -446,10 +477,20 @@ def train_model(key, params, task, prep, settings):
     cv = None
 
     labels = sorted(set(y_tr) | set(y_te)) if task == "Classification" else None
+    metrics, metrics_tr = compute_metrics(task, y_te, y_pred), compute_metrics(task, y_tr, y_pred_tr)
+    extra = {}
+    if bin_reg:
+        # accuracy / precision / recall / F1 from the predictions: class 1 when prediction >= 0.5
+        yt_te, yp_te = binary_from_regression(y_te, y_pred)
+        yt_tr, yp_tr = binary_from_regression(y_tr, y_pred_tr)
+        metrics = {**compute_metrics("Classification", yt_te, yp_te), **metrics}
+        metrics_tr = {**compute_metrics("Classification", yt_tr, yp_tr), **metrics_tr}
+        labels = ["0", "1"]
+        extra = {"binary_reg": True, "thr": BINARY_THRESHOLD, "y_cls_te": yt_te, "y_cls_pred": yp_te}
     r = {
         "key": key, "name": ALGO_BY_KEY[key]["name"], "task": task, "params": dict(params), "pipe": pipe,
         "X_tr": X_tr, "y_tr": y_tr, "X_te": X_te, "y_te": y_te, "y_pred": y_pred, "y_pred_tr": y_pred_tr,
-        "metrics": compute_metrics(task, y_te, y_pred), "metrics_train": compute_metrics(task, y_tr, y_pred_tr),
+        "metrics": metrics, "metrics_train": metrics_tr, **extra,
         "cv": cv, "fit_time": fit_time, "pred_time": pred_time, "notes": notes, "conv_warn": conv_warn,
         "labels": labels, "n_total": len(X), "settings": dict(settings),
     }
@@ -460,6 +501,8 @@ def train_model(key, params, task, prep, settings):
 # ───────────────────────────── logs ─────────────────────────────
 def _feature_names(pipe):
     try:
+        if hasattr(pipe.named_steps["model"], "pca_"):
+            return ["PC1"]
         return [str(n) for n in pipe.named_steps["prep"].get_feature_names_out()]
     except Exception:
         return None
@@ -472,7 +515,7 @@ def _params_line(model):
             "C45Classifier": ["max_depth"],
             "DecisionTreeClassifier": ["criterion", "max_depth", "min_samples_split", "min_samples_leaf", "ccp_alpha"],
             "DecisionTreeRegressor": ["criterion", "max_depth", "min_samples_split", "min_samples_leaf", "ccp_alpha"],
-            "LinearRegression": ["fit_intercept"], "BinnedCategoricalNB": ["alpha"],
+            "LinearRegression": ["fit_intercept"], "PCALinearRegression": ["fit_intercept"], "BinnedCategoricalNB": ["alpha"],
             "MLPClassifier": ["hidden_layer_sizes", "activation", "solver", "learning_rate_init", "max_iter", "alpha", "batch_size", "early_stopping"],
             "MLPRegressor": ["hidden_layer_sizes", "activation", "solver", "learning_rate_init", "max_iter", "alpha", "batch_size", "early_stopping"]}
     name = type(model).__name__
@@ -508,6 +551,9 @@ def build_log(r, prep):
     m, mt = r["metrics"], r["metrics_train"]
     L.append("- test : " + "   ".join(f"{k} {fmt_num(v)}" for k, v in m.items()))
     L.append("- train: " + "   ".join(f"{k} {fmt_num(v)}" for k, v in mt.items()))
+    if r.get("binary_reg"):
+        L.append(f"note: Accuracy, Precision, Recall and F1 come from the predictions: class 1 when the prediction is "
+                 f">= {r['thr']}, otherwise 0 (macro average over the two classes, like the classifiers).")
     main = MAIN_METRIC[task]
     gap = mt[main] - m[main]
     if gap > 0.10:
@@ -567,6 +613,15 @@ def model_summary(r, names):
         imp = pd.Series(model.feature_importances_, index=names or None).sort_values(ascending=False)
         out.append("most important: " + ", ".join(f"{short_label(k, 20)} ({v:.2f})" for k, v in imp.head(3).items() if v > 0))
     elif key == "reg":
+        if hasattr(model, "pca_"):
+            try:
+                in_names = [str(n) for n in r["pipe"].named_steps["prep"].get_feature_names_out()]
+                load = model.pca_.components_[0]
+                top = np.argsort(-np.abs(load))[:4]
+                out.append(f"PCA: PC1 combines {len(in_names)} inputs and keeps {model.pca_.explained_variance_ratio_[0]:.0%} of their variance")
+                out.append("strongest loadings: " + ", ".join(f"{short_label(in_names[j], 16)} ({load[j]:+.2f})" for j in top))
+            except Exception:
+                pass
         terms = np.atleast_1d(model.coef_).ravel()
         icpt = float(np.atleast_1d(model.intercept_)[0])
         order = np.argsort(-np.abs(terms))[:6]
@@ -588,7 +643,9 @@ def model_summary(r, names):
 # ───────────────────────────── single-prediction explanations ─────────────────────────────
 def _row(r, i):
     pre = r["pipe"].named_steps["prep"]
-    return pre.transform(r["X_te"].iloc[[i]])
+    Z = pre.transform(r["X_te"].iloc[[i]])
+    pca = getattr(r["pipe"].named_steps["model"], "pca_", None)
+    return pca.transform(np.asarray(Z, dtype=float)) if pca is not None else Z
 
 
 def explain(r, i):
