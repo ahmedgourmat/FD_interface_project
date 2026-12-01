@@ -490,9 +490,7 @@ def _algo_tab(algo, prep, task, settings, fp):
             # numeric target with few values (e.g. a 0/1 target from "Binary (0/1)"): linear regression works on the numbers
             task = "Regression"
             settings = {**settings, "score": "R²", "binary_reg": True}   # same split as the classifiers; fp stays the same
-            st.info(f"{algo['name']} uses your numeric target ({_y.nunique()} distinct values, e.g. 0/1) as numbers. "
-                    "Accuracy, Precision, Recall and F1 are computed from its predictions (class 1 when the prediction "
-                    "is ≥ 0.5), so it appears in the comparison table with the other models.")
+           
         else:
             st.warning(f"{algo['name']} needs a numeric target, but yours is categorical. Use k-NN, Naive Bayes, "
                        "C4.5, CART or MLP, or make the target numeric.")
